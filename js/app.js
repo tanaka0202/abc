@@ -1,6 +1,6 @@
 // 画面全体の制御
 import { el, clear, $, fmtTime, fmtDateTime, uuid, errorMessage, isMobile, isTouchDevice, APP_VERSION, debounce, sleep } from './util.js';
-import { loadSettings, getSettings, saveSettings, setupStatus, sharedPart, applyShared } from './settings.js';
+import { loadSettings, getSettings, saveSettings, setupStatus, sharedPart, applyShared, sharedDiffers, mergeNewerRelay } from './settings.js';
 import { putSession, getSession, listSessions, requestPersistence, wipeAll, getChunks, getFiles, kvGet, kvSet } from './db.js';
 import { Recorder } from './recorder.js';
 import { msLogin, msGetToken, msSignedIn, msLogout, msSilent, msRenewal, googleLogin, googleTokenValid, googleLogout, googleSilent, googleRenewal, completePendingAuth, canBounce, frameKnownFail, reachable, silentRedirect, NeedLogin, redirectUri } from './auth.js';
@@ -10,14 +10,15 @@ import * as memos from './memos.js';
 import * as pipe from './pipeline.js';
 import { LivePublisher, LiveWatcher, StandbyAgent, requestRemoteStop, requestRemote, requestRemoteStart, readAllMemos, rootPath, metaPath } from './sync.js';
 import { testApiKey } from './gemini.js';
-import { eventsAround } from './gcal.js';
+import { eventsAround, relayReady, relayCall, relayHealthy } from './gcal.js';
+import { newRelayKey, relayScript, RELAY_URL_RE, RELAY_KEY_RE } from './gasrelay.js';
 import * as tp from './textproc.js';
 import { getUsage, getKaizen } from './usage.js';
 import { pcmBlobFromChunks, wavFromPcmBlob } from './wav.js';
 import { qrCanvas } from './qr.js';
 import { SETUP_PREFIX, setupPayload, encodeSetup, parseSetup } from './setuplink.js';
 import { Blackout } from './blackout.js';
-import { toast, holdButton, confirmDialog, formDialog, renderMarkdown, chip, progressBar, section } from './ui.js';
+import { toast, holdButton, confirmDialog, formDialog, renderMarkdown, chip, progressBar, section, icon } from './ui.js';
 
 // ---------------------------------------------------------------------------
 // 状態
@@ -102,7 +103,7 @@ async function boot() {
   // サインインが切れていて、見えない枠でのつなぎ直しが使えない端末：画面を出す前に、一瞬だけサービスへ移動して戻る
   if (!setupRaw && (await bounceIfNeeded({ early: true }))) return;
   S.status.ms = await msSignedIn();
-  S.status.google = await googleTokenValid();
+  S.status.google = relayReady() || await googleTokenValid();
   S.vocabProject = getSettings().lastProjectId || 'common';
   vocab.setVocabUploader(uploadVocab);
 
@@ -140,6 +141,12 @@ async function boot() {
   // サインインの自動更新：開いた直後と、開いている間は5分ごとに確かめる
   keepConnections({ startup: true });
   setInterval(() => keepConnections(), 5 * 60 * 1000);
+  // カレンダーの自動登録（Apps Script）：登録できずに保留になった予定を、開いた直後・2分ごと・通信が戻ったとき・画面に戻ったときに登録し直す
+  const retryCal = () => { if (relayReady()) flushCalendarPending(); };
+  setTimeout(retryCal, 3000);
+  setInterval(retryCal, 2 * 60 * 1000);
+  window.addEventListener('online', retryCal);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') retryCal(); });
 }
 
 // ---------------------------------------------------------------------------
@@ -150,7 +157,7 @@ async function renewalNeeds() {
   const st = getSettings();
   return {
     ms: st.onedrive.clientId ? await msRenewal() : 'no',
-    google: st.google.clientId ? await googleRenewal() : 'no',
+    google: st.google.clientId && !relayReady(st) ? await googleRenewal() : 'no', // 自動登録（Apps Script）を使う場合は、Googleのサインインは要らない
   };
 }
 
@@ -207,10 +214,10 @@ async function keepConnections({ startup = false } = {}) {
   } catch { /* 次回 */ } finally { S.keeping = false; }
 }
 
-/** サインインが切れていて保留になっていたカレンダー登録を、つながったときにまとめて行う */
+/** 保留になっていたカレンダー登録（サインイン切れ・通信の途切れ）を、つながったときにまとめて行う */
 async function flushCalendarPending() {
   const st = getSettings();
-  if (!st.google.clientId || !st.google.autoCalendar || S.flushingCal) return;
+  if ((!st.google.clientId && !relayReady(st)) || !st.google.autoCalendar || S.flushingCal) return;
   S.flushingCal = true;
   try {
     for (const rec of await listSessions()) {
@@ -245,7 +252,9 @@ async function afterMsReady() {
     else await uploadVocab(vocab.getVocab());
     const shared = await od.readJson(od.joinPath(rootPath(), '_app', 'settings.json'));
     if (shared) await applyShared(shared);
-    else await od.uploadJson(od.joinPath(rootPath(), '_app', 'settings.json'), sharedPart());
+    // 相手にない項目や、この端末のほうが新しい項目（カレンダーの自動登録など）があれば書き戻す
+    if (!shared || sharedDiffers(shared)) await od.uploadJson(od.joinPath(rootPath(), '_app', 'settings.json'), sharedPart());
+    if (shared && relayReady() && !S.status.google) { S.status.google = true; renderHeader(); flushCalendarPending().catch(() => {}); }
   } catch (e) {
     if (e instanceof NeedLogin) { S.status.ms = false; renderHeader(); }
   }
@@ -292,10 +301,10 @@ async function ensureMs(interactive) {
 // ナビゲーション
 // ---------------------------------------------------------------------------
 const VIEWS = [
-  { id: 'meeting', label: '会議', icon: '●' },
-  { id: 'list', label: '一覧', icon: '☰' },
-  { id: 'vocab', label: '単語帳', icon: '📖' },
-  { id: 'settings', label: '設定', icon: '⚙' },
+  { id: 'meeting', label: '会議', icon: 'pen' },
+  { id: 'list', label: '一覧', icon: 'list' },
+  { id: 'vocab', label: '単語帳', icon: 'book' },
+  { id: 'settings', label: '設定', icon: 'sliders' },
 ];
 
 function bindNav() {
@@ -303,7 +312,7 @@ function bindNav() {
   clear(nav);
   for (const v of VIEWS) {
     nav.appendChild(el('button', { type: 'button', class: 'nav-btn', dataset: { view: v.id }, onclick: () => go(v.id) },
-      el('span', { class: 'nav-icon', 'aria-hidden': 'true' }, v.icon), el('span', {}, v.label)));
+      el('span', { class: 'nav-icon' }, icon(v.icon, 22)), el('span', { class: 'nav-label' }, v.label)));
   }
 }
 
@@ -341,10 +350,15 @@ function renderHeader() {
   const ss = setupStatus(st);
   box.appendChild(chip(!ss.onedrive ? 'OneDrive 未設定' : S.status.ms ? 'OneDrive ✓' : 'OneDrive 要サインイン', !ss.onedrive ? 'muted' : S.status.ms ? 'ok' : 'warn'));
   box.appendChild(chip(ss.gemini ? 'Gemini ✓' : ss.geminiKeyOnly ? 'Gemini 課金確認待ち' : 'Gemini 未設定', ss.gemini ? 'ok' : 'warn'));
-  if (ss.google) box.appendChild(chip(S.status.google ? 'カレンダー ✓' : 'カレンダー 要更新', S.status.google ? 'ok' : 'muted'));
+  if (ss.google) {
+    // 自動登録（Apps Script）は期限切れがないので、設定の誤りで失敗したときだけ「要確認」を出す
+    const relay = relayReady(st);
+    const calOk = relay ? relayHealthy() : S.status.google;
+    box.appendChild(chip(calOk ? 'カレンダー ✓' : relay ? 'カレンダー 要確認' : 'カレンダー 要更新', calOk ? 'ok' : relay ? 'warn' : 'muted'));
+  }
   if (S.rec) box.appendChild(chip(`録音中 ${fmtTime(S.rec.elapsed)}`, 'rec'));
   else if (S.standbyAgent) box.appendChild(chip('待機中', 'warn'));
-  else if (S.remote && S.remote.status === 'recording') box.appendChild(chip(`${S.remote.deviceName}で録音中`, 'rec'));
+  else if (S.remote && S.remote.status === 'recording') box.appendChild(chip(`${S.remote.deviceName}で録音中`, 'live'));
 }
 
 // ===========================================================================
@@ -358,8 +372,17 @@ function memoTarget() {
   return S.draft;
 }
 
+/** ほかの端末で録音中で、この端末はメモを取るだけのとき：録音の表示を最小にして、メモを広く使う */
+function memoFocus() {
+  return !!(S.remote && S.remote.status === 'recording' && !S.rec && !S.showLocalRec && !S.standbyAgent);
+}
+function applyMeetingLayout() {
+  const g = $('#meeting-grid');
+  if (g) g.classList.toggle('memo-focus', memoFocus());
+}
+
 function viewMeeting() {
-  const wrap = el('div', { class: 'grid-2' });
+  const wrap = el('div', { class: 'grid-2 meeting', id: 'meeting-grid' });
   const left = el('div', { class: 'col' });
   const right = el('div', { class: 'col' });
   left.appendChild(el('div', { id: 'recover-box' }));
@@ -369,6 +392,7 @@ function viewMeeting() {
   left.appendChild(el('div', { id: 'proc-box' }));
   right.appendChild(el('div', { id: 'memo-box' }));
   appendAll(wrap, left, right);
+  wrap.classList.toggle('memo-focus', memoFocus());
   queueMicrotask(() => { renderRecover(); renderRemote(); renderUnsaved(); renderRec(); renderProc(); renderMemoBox(); refreshUnsaved(); });
   return wrap;
 }
@@ -400,7 +424,7 @@ function onRemoteChange(live) {
     live = null;
   }
   if (live) {
-    if (!S.remote || S.remote.sessionId !== live.sessionId) { S.otherMemos = []; S.remoteMeta = null; }
+    if (!S.remote || S.remote.sessionId !== live.sessionId) { S.otherMemos = []; S.remoteMeta = null; S.showLocalRec = false; }
     S.remote = { ...live, savedAt: Date.now() };
     kvSet('remoteTarget', S.remote);
     if (live.status === 'recording') toast(`${live.deviceName}で録音中の会議「${live.title}」につながりました。ここで書いたメモは録音の時刻と結びつきます。`, 'ok', 6000);
@@ -447,14 +471,20 @@ function renderRemote() {
   const r = S.remote;
   if (!r || S.rec) return;
   const meta = S.remoteMeta;
-  const card = el('section', { class: 'card remote' });
+  applyMeetingLayout();
+  const card = el('section', { class: `card remote ${r.status === 'recording' ? 'live' : ''}` });
   if (r.status === 'recording') {
-    appendAll(card, 
-      el('div', { class: 'remote-head' }, el('span', { class: 'dot rec' }), el('strong', {}, `${r.deviceName}で録音中`), el('span', { id: 'remote-time', class: 'mono big' }, fmtTime((Date.now() - r.startedAt) / 1000))),
-      el('p', {}, `会議：${r.title}`),
-      el('p', { class: 'muted small' }, '右（スマホでは下）のメモ欄に書くと、録音の時刻と自動で結びつきます。'),
-      holdButton(`${r.deviceName}の録音を終了`, () => remoteStop(r), { className: 'danger wide', enabled: getSettings().recording.holdToStop, hint: '長押しで終了' }),
-      el('p', { class: 'muted small' }, '終了しても、すぐには保存しません。終了後に「保存を始める」を押すと保存されます。'));
+    // 録音はほかの端末が担当。ここでは、会議名と経過時間だけを1行で示す（終了の操作は控えめに置く）
+    appendAll(card,
+      el('div', { class: 'live-bar' },
+        el('span', { class: 'live-dot', 'aria-hidden': 'true' }),
+        el('div', { class: 'live-text' },
+          el('span', { class: 'live-who' }, `${r.deviceName}で録音中`),
+          el('span', { class: 'live-title' }, r.title)),
+        el('span', { id: 'remote-time', class: 'live-time' }, fmtTime((Date.now() - r.startedAt) / 1000)),
+        el('div', { class: 'live-actions' },
+          holdButton(`${r.deviceName}の録音を終了`, () => remoteStop(r), { className: 'small quiet', enabled: getSettings().recording.holdToStop, hint: '長押しで終了' }),
+          S.showLocalRec ? null : el('button', { class: 'btn ghost small', type: 'button', id: 'btn-local-rec', onclick: () => { S.showLocalRec = true; renderRemote(); renderRec(); renderMemoBox(); } }, 'この端末でも録音'))));
   } else if (r.status === 'recorded' && !(meta && meta.steps && meta.steps.audio)) {
     appendAll(card, 
       el('div', { class: 'remote-head' }, el('span', { class: 'dot' }), el('strong', {}, `${r.deviceName}の録音を終了しました`)),
@@ -534,18 +564,14 @@ function renderRec() {
       el('p', {}, 'ほかの端末の「録音開始」で、この端末の録音が始まります。'),
       el('p', { class: 'muted small' }, 'このアプリを開いたまま、画面を消さないでください（画面のスリープは自動で防いでいます）。'),
       el('div', { class: 'row' },
-        el('button', { class: 'btn rec-btn', id: 'btn-start', type: 'button', onclick: () => handleStart() }, el('span', { class: 'dot' }), 'この端末で録音開始'),
+        el('button', { class: 'btn rec-btn', id: 'btn-start', type: 'button', onclick: () => handleStart() }, 'この端末で会議開始'),
         el('button', { class: 'btn', type: 'button', onclick: enterDark }, '画面を黒くする'),
         el('button', { class: 'btn ghost', type: 'button', id: 'btn-standby-off', onclick: leaveStandby }, '待機をやめる'))));
     return;
   }
-  // 他の端末で録音中のときは、この端末の録音欄を小さくまとめる（押し間違い防止）
-  if (S.remote && S.remote.status === 'recording' && !S.showLocalRec) {
-    box.appendChild(el('section', { class: 'card' },
-      el('p', { class: 'muted small' }, `${S.remote.deviceName}で録音中のため、この端末ではメモを取れます。`),
-      el('button', { class: 'btn ghost small', type: 'button', onclick: () => { S.showLocalRec = true; renderRec(); } }, 'この端末でも別に録音する')));
-    return;
-  }
+  // 他の端末で録音中のときは、この端末の録音欄は出さない（メモに集中する。押し間違いも防ぐ）
+  applyMeetingLayout();
+  if (S.remote && S.remote.status === 'recording' && !S.showLocalRec) return;
   // 録音前の設定
   const projects = vocab.projects();
   const title = el('input', { class: 'input', id: 'in-title', placeholder: '会議名（空欄なら日時）', value: S.setupTitle || '', oninput: (e) => { S.setupTitle = e.target.value; } });
@@ -561,8 +587,8 @@ function renderRec() {
   ];
   const lastScene = scenes.some(([v]) => v === st.lastScene) ? st.lastScene : 'room';
   const source = el('select', { class: 'input', id: 'in-scene' }, scenes.map(([v, label]) => el('option', { value: v, selected: v === lastScene }, label)));
-  const fromCal = st.google.clientId ? el('button', { class: 'btn ghost small', type: 'button', onclick: pickFromCalendar }, '📅 予定から取り込む') : null;
-  const startBtn = el('button', { class: 'btn rec-btn', id: 'btn-start', type: 'button', onclick: () => handleStart() }, el('span', { class: 'dot' }), '録音開始');
+  const fromCal = st.google.clientId || relayReady(st) ? el('button', { class: 'btn ghost small', type: 'button', id: 'btn-from-cal', onclick: pickFromCalendar }, icon('calendar', 16), '予定から取り込む') : null;
+  const startBtn = el('button', { class: 'btn rec-btn', id: 'btn-start', type: 'button', onclick: () => handleStart() }, '会議開始');
   // ほかの端末が待機中なら、その端末の録音をここから始められる
   const sb = S.remoteStandby;
   const remoteStartBtn = sb ? el('button', { class: 'btn primary wide', id: 'btn-remote-start', type: 'button', onclick: () => remoteStart(sb) }, `${sb.deviceName}で録音開始（待機中）`) : null;
@@ -570,7 +596,7 @@ function renderRec() {
     S.status.ms ? el('button', { class: 'btn ghost small', type: 'button', id: 'btn-standby', onclick: enterStandby }, 'ほかの端末からの開始を待つ（待機）') : null,
     el('button', { class: 'btn ghost small', type: 'button', id: 'btn-import', onclick: importAudioUI }, '音声ファイルを取り込む'));
   box.appendChild(el('section', { class: 'card rec-card' },
-    el('h2', {}, '録音'),
+    el('h2', {}, '新しい会議'),
     el('div', { class: 'field' }, el('span', {}, '会議名'), el('div', { class: 'row nowrap' }, title, fromCal)),
     el('div', { class: 'row' }, el('label', { class: 'field grow' }, el('span', {}, '案件（単語帳）'), proj), el('label', { class: 'field grow' }, el('span', {}, '議事録の種類'), tpl)),
     el('label', { class: 'field' }, el('span', {}, '参加者'), people),
@@ -596,7 +622,7 @@ function setupHint() {
 
 async function pickFromCalendar() {
   try {
-    await googleInteractive();
+    if (!relayReady()) await googleInteractive();
     const evs = await eventsAround(new Date());
     if (!evs.length) { toast('前後2時間に予定が見つかりませんでした'); return; }
     const dlg = el('dialog', { class: 'dialog' }, el('h3', {}, '予定から取り込む'),
@@ -1352,7 +1378,7 @@ async function runStep2UI(target) {
   const st = getSettings();
   try {
     // ボタンを押した直後でないと認証画面がブロックされるため、通信を伴うOneDriveの確認より先に行う
-    if (st.google.clientId && st.google.autoCalendar && !(await googleTokenValid())) {
+    if (st.google.clientId && !relayReady(st) && st.google.autoCalendar && !(await googleTokenValid())) {
       try { await googleInteractive(); } catch { /* カレンダーなしで続行 */ }
     }
     if (!(await ensureMs(true))) { toast('OneDriveの設定が必要です', 'warn'); return; }
@@ -1416,7 +1442,7 @@ function renderProc() {
   const card = el('section', { class: 'card' }, el('h2', {}, `直前の会議：${s.title}`),
     el('p', {}, `${fmtDateTime(s.startedAt)}　${fmtTime(s.durationSec)}　${statusLabel(s)}`),
     s.error ? el('p', { class: 'warn small' }, s.error) : null,
-    s.calendarPending ? el('p', { class: 'muted small' }, 'カレンダーは、②の実行時か「カレンダー登録」で登録します。') : null);
+    s.calendarPending ? el('p', { class: 'muted small' }, relayReady() ? 'カレンダーへの登録は、通信が戻ったときに自動で行います。' : 'カレンダーは、②の実行時か「カレンダー登録」で登録します。') : null);
   const row = el('div', { class: 'row' });
   if (s.status === 'saved') {
     card.appendChild(el('p', { class: 'muted small' }, '録音はOneDriveに保存済みです。書き起こしは、PCでこのアプリを開くと自動で始まります。できあがると、ここでお知らせします。'));
@@ -1437,11 +1463,13 @@ function renderMemoBox() {
   clear(box);
   const target = memoTarget();
   const st = getSettings();
-  const where = S.rec ? 'この端末の録音' : S.remote ? `${S.remote.deviceName}の録音「${S.remote.title}」` : target.isDraft ? '次に開始する録音' : `「${target.title}」`;
+  const where = S.rec ? 'この端末の録音' : S.remote ? `${S.remote.deviceName}の録音「${S.remote.title}」` : target.isDraft ? '次に開始する会議' : `「${target.title}」`;
+  const focus = memoFocus();
+  applyMeetingLayout();
   const prev = $('#memo-input');
   const hadFocus = prev && document.activeElement === prev;
   const input = el('textarea', {
-    class: 'input memo-input', id: 'memo-input', rows: isMobile() ? 3 : 5,
+    class: 'input memo-input', id: 'memo-input', rows: focus ? (isMobile() ? 5 : 8) : (isMobile() ? 3 : 5),
     placeholder: 'メモを入力（Enterで確定、Shift+Enterで改行、空欄でSpaceを押すと★ピン留め）',
   });
   input.value = S.memoDraftText || '';
@@ -1457,16 +1485,15 @@ function renderMemoBox() {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitMemo(); }
     else if (e.key === ' ' && !input.value) { e.preventDefault(); quickMemo('star'); }
   });
-  box.appendChild(el('section', { class: 'card memo-card' },
-    el('h2', {}, 'メモ'),
-    el('p', { class: 'muted small' }, `記録先：${where}`),
+  box.appendChild(el('section', { class: `card memo-card ${focus ? 'focus' : ''}` },
+    el('div', { class: 'card-head' }, el('h2', {}, 'メモ'), el('span', { class: 'muted small' }, focus ? `${S.remote.deviceName}の録音の時刻と結びつけて記録します` : `記録先：${where}`)),
     input,
-    el('div', { class: 'row between' },
-      el('span', { id: 'memo-lock', class: 'muted small mono' }),
-      el('div', { class: 'row' },
-        el('button', { class: 'btn', type: 'button', onclick: () => quickMemo('star') }, '★'),
+    el('div', { class: 'memo-bar' },
+      el('div', { class: 'phrases' }, (st.memo.phrases || []).map((p) => el('button', { class: 'btn small pill', type: 'button', onclick: () => quickMemo('phrase', p) }, p))),
+      el('div', { class: 'memo-actions' },
+        el('span', { id: 'memo-lock', class: 'muted small mono' }),
+        el('button', { class: 'btn icon-only', type: 'button', title: '★ピン留め（入力欄が空のときSpace）', 'aria-label': '★ピン留め', onclick: () => quickMemo('star') }, icon('star', 18)),
         el('button', { class: 'btn primary', type: 'button', onclick: submitMemo }, 'メモ追加'))),
-    el('div', { class: 'phrases' }, (st.memo.phrases || []).map((p) => el('button', { class: 'btn small ghost', type: 'button', onclick: () => quickMemo('phrase', p) }, p))),
     el('div', { id: 'memo-list', class: 'memo-list' })));
   if (hadFocus) input.focus();
   loadMemosFor(target).then(renderMemoList);
@@ -1718,7 +1745,9 @@ function viewDetail() {
         el('button', { class: 'btn small ghost', type: 'button', onclick: () => jumpStar(1) }, '次の★へ'),
         el('button', { class: 'btn small ghost', type: 'button', onclick: () => jumpStar(-1) }, '前の★へ')),
       actions,
-      st.google.clientId ? null : (s.calendarUrl ? el('p', { class: 'muted small' }, 'カレンダー連携が未設定のため、「カレンダー登録」で登録画面を開きます。') : null)),
+      st.google.clientId || relayReady(st)
+        ? (s.calendarPending ? el('p', { class: 'muted small', id: 'cal-pending' }, `カレンダーへの登録は保留中です${s.calendarError ? `（${s.calendarError}）` : ''}。つながったときに自動で登録します。`) : null)
+        : (s.calendarUrl ? el('p', { class: 'muted small' }, 'カレンダーの自動登録が未設定のため、「カレンダー登録」で登録画面を開きます。') : null)),
     el('div', { class: 'tabs' }, [['transcript', '書き起こし'], ['memos', 'メモ'], ['minutes', '議事録'], ['materials', '資料']].map(([id, label]) =>
       el('button', { type: 'button', class: `tab ${S.detailTab === id ? 'active' : ''}`, onclick: () => { S.detailTab = id; render(); } }, label))),
     el('div', { id: 'detail-body' }));
@@ -1780,7 +1809,7 @@ function detailTranscript(s) {
   const mm = currentDetailMemos();
   const edits = {};
   card.appendChild(el('div', { class: 'row between' },
-    el('span', { class: 'muted small' }, `発言 ${segs.length}件${s.transcript.corrections ? `／用語の補正 ${s.transcript.corrections}件` : ''}${s.refineError ? '（用語補正は失敗）' : ''}`),
+    el('span', { class: 'muted small', id: 'tr-summary' }, `発言 ${segs.length}件${s.transcript.corrections ? `／用語の補正 ${s.transcript.corrections}件` : ''}${s.refineError ? '（用語補正は失敗）' : ''}${s.transcript.skippedSilenceSec >= 10 ? `／長い無音（計${fmtTime(s.transcript.skippedSilenceSec)}）は送らずに書き起こし` : ''}`),
     S.editTranscript
       ? el('div', { class: 'row' },
         el('button', { class: 'btn ghost small', type: 'button', onclick: () => { S.editTranscript = false; renderDetailBody(); } }, 'やめる'),
@@ -1943,7 +1972,7 @@ async function offerSetupImport(raw) {
       el('ul', { class: 'small' },
         el('li', {}, `OneDrive：アプリID ${tail(p.od)}、保存先「${p.r || '会議録音アーカイブ'}」`),
         el('li', {}, p.g ? `Gemini：APIキー ${tail(p.g)}${p.p ? '（課金を有効にしたキー）' : ''}` : 'Gemini：キーは含まれていません（この端末で貼り付けます）'),
-        el('li', {}, p.gc ? `Googleカレンダー：${p.ga || 'アカウント未指定'}` : 'Googleカレンダー：設定なし')),
+        el('li', {}, p.cu ? 'Googleカレンダー：自動登録（Apps Script）' : p.gc ? `Googleカレンダー：${p.ga || 'アカウント未指定'}` : 'Googleカレンダー：設定なし')),
       el('p', { class: 'warn small' }, 'ご自身の端末に表示したQRコードを読み取った場合だけ「取り込む」を押してください。人から送られてきたリンクの場合は「やめる」を押してください（会議の内容の送り先を書き換えられるおそれがあります）。'),
       overwrite ? el('p', { class: 'warn small strong' }, 'この端末の今の設定を上書きします。') : null,
       el('div', { class: 'row end' },
@@ -1957,6 +1986,7 @@ async function offerSetupImport(raw) {
   const patch = { onedrive: { clientId: p.od, rootPath: p.r || '会議録音アーカイブ' } };
   if (p.g) patch.gemini = { apiKey: p.g, paidConfirmed: !!p.p };
   if (p.gc) patch.google = { clientId: p.gc, account: p.ga || '' };
+  if (p.cu) patch.google = { ...(patch.google || {}), relayUrl: p.cu, relayKey: p.ck, relayAt: Date.now() };
   await saveSettings(patch);
   renderHeader();
   render();
@@ -1964,7 +1994,7 @@ async function offerSetupImport(raw) {
   const dlg = el('dialog', { class: 'dialog' },
     el('h3', {}, '取り込みました'),
     el('p', { class: 'small' }, '最後に、この端末でOneDriveにサインインしてください。Microsoftの決まりで、サインインだけは端末ごとに1回必要です。'),
-    p.gc ? el('p', { class: 'muted small' }, 'Googleカレンダーは、この端末で②（議事録作成）を実行するときに、必要なら確認の画面が出ます。') : null,
+    p.cu ? el('p', { class: 'muted small' }, 'Googleカレンダーへの登録は、この端末からも自動で行われます（サインインは不要です）。') : p.gc ? el('p', { class: 'muted small' }, 'Googleカレンダーは、この端末で②（議事録作成）を実行するときに、必要なら確認の画面が出ます。') : null,
     el('div', { class: 'row end' },
       el('button', { class: 'btn ghost', type: 'button', onclick: () => dlg.close() }, 'あとで'),
       el('button', { class: 'btn primary', type: 'button', onclick: async () => { dlg.close(); await signInOneDrive(); } }, 'OneDriveにサインイン')));
@@ -2072,13 +2102,13 @@ async function renameSpeakersUI(s) {
 
 async function calendarUI(s) {
   const st = getSettings();
-  if (!st.google.clientId) {
+  if (!st.google.clientId && !relayReady(st)) {
     const ev = pipe.calendarEvent(s, s.minutes && s.minutes.data);
     window.open(tp.calendarTemplateUrl(ev, st.google.account), '_blank', 'noopener');
     return;
   }
   try {
-    await googleInteractive();
+    if (!relayReady(st)) await googleInteractive();
     if (!s.folderPath) await pipe.ensureFolder(s);
     if (!s.folderWebUrl && s.folderPath) s.folderWebUrl = await od.webUrl(s.folderPath);
     const ok = await pipe.tryCalendar(s, s.minutes && s.minutes.data);
@@ -2173,7 +2203,7 @@ function viewSettings() {
     el('ol', { class: 'steps' },
       el('li', { class: ss.onedrive && S.status.ms ? 'done' : '' }, 'OneDrive：アプリIDを入力してサインイン'),
       el('li', { class: ss.gemini ? 'done' : '' }, 'Gemini：課金を有効にしたプロジェクトのAPIキーを入力し、確認欄にチェック'),
-      el('li', { class: ss.google ? 'done' : '' }, 'Googleカレンダー：クライアントIDを入力（任意。未設定でも登録リンクで代替）')),
+      el('li', { class: ss.google ? 'done' : '' }, 'Googleカレンダー：自動登録を設定（任意。未設定でも、会議ごとの「カレンダー登録」で登録できます）')),
     redirectBox(),
     el('p', { class: 'muted small' }, '設定は端末ごとに保存されます。2台目の端末では、OneDriveにサインインすると単語帳と共通の設定が自動で取り込まれます（APIキーは各端末で入力）。')));
 
@@ -2201,37 +2231,91 @@ function viewSettings() {
   const tModel = inp(st.gemini.transcribeModel);
   const xModel = inp(st.gemini.textModel);
   const mModel = inp(st.gemini.minutesModel);
+  const tier = el('select', { class: 'input', id: 'set-gemini-tier' },
+    [['1', 'Tier 1（課金を設定した直後の段階）'], ['2', 'Tier 2 以上']].map(([v, label]) => el('option', { value: v, selected: String(st.gemini.tier || '1') === v }, label)));
   wrap.appendChild(section('Gemini（書き起こし・議事録）',
     f('APIキー', key, 'この端末にだけ保存されます。AI Studioで作ったキーは、最初からGemini APIだけに制限されています。月の上限（Spend）を設定し、自動チャージはオフにしてください（手順書3章）。'),
     el('label', { class: 'check strong' }, paid, 'このキーは、課金（Cloud Billing）を有効にしたプロジェクトのものです'),
     el('p', { class: 'muted small' }, '無料枠では、送った内容がGoogleの製品改善に使われ、人が読むこともあります。課金を有効にしたプロジェクトでは学習に使われません。確認するまで、このアプリはGeminiに何も送りません。'),
     el('p', { class: 'muted small' }, '確認のしかた：Google AI Studio の「Billing」画面で、このキーのプロジェクトが有料（Paid）になっていて、前払い残高が0ドルより多いこと。前払い残高は購入から12か月で失効し、0ドルになるとGoogle AI Proのクレジットも使えなくなります（手順書3章）。'),
+    f('Geminiの利用段階（Tier）', tier, 'Geminiには、段階ごとに「1分あたりに送れる量」の上限があります。Tier 1では、書き起こしは1分あたり音声4分ぶんほどしか送れないため、1時間の会議の書き起こしに15分ほどかかります（上限に合わせて、自動で待ちながら進めます）。Tier 2では、その10倍ほど速くなります。今の段階は、Google AI Studioの「Billing」（課金）画面で確認できます。段階が分からなければ、Tier 1のままにしてください。'),
     el('details', {}, el('summary', {}, 'モデルの設定（通常は変更不要）'),
       f('書き起こし（話者分離）', tModel), f('用語補正・単語の抽出', xModel), f('議事録', mModel)),
     el('div', { class: 'row' },
-      el('button', { class: 'btn primary', type: 'button', onclick: async () => { await saveSettings({ gemini: { apiKey: key.value.trim(), paidConfirmed: paid.checked, transcribeModel: tModel.value.trim(), textModel: xModel.value.trim(), minutesModel: mModel.value.trim() } }); toast('保存しました', 'ok'); renderHeader(); } }, '保存'),
+      el('button', { class: 'btn primary', type: 'button', onclick: async () => { await saveSettings({ gemini: { apiKey: key.value.trim(), paidConfirmed: paid.checked, tier: tier.value, transcribeModel: tModel.value.trim(), textModel: xModel.value.trim(), minutesModel: mModel.value.trim() } }); await pushShared().catch(() => {}); toast('保存しました', 'ok'); renderHeader(); } }, '保存'),
       el('button', { class: 'btn', type: 'button', onclick: async () => { try { const models = await testApiKey(key.value.trim()); const need = [tModel.value.trim(), xModel.value.trim(), mModel.value.trim()]; const missing = need.filter((m) => !models.includes(m)); toast(missing.length ? `キーは有効ですが、次のモデルが一覧にありません：${missing.join('、')}` : 'キーは有効です。必要なモデルも利用できます。', missing.length ? 'warn' : 'ok', 8000); } catch (e) { toast(errorMessage(e), 'error'); } } }, 'キーを確認'))));
 
-  // Google
+  // Googleカレンダー
+  // おすすめ：自動登録（利用者自身の Apps Script）。サインインが要らず、期限切れもなく、スマホで保存したときにも登録される
+  const gAuto = el('input', { type: 'checkbox', id: 'set-gcal-auto', checked: st.google.autoCalendar });
+  const gSum = el('input', { type: 'checkbox', id: 'set-gcal-summary', checked: st.privacy.calendarSummary });
+  const relayUrl = inp(st.google.relayUrl, { id: 'set-relay-url', placeholder: 'https://script.google.com/macros/s/…/exec', autocomplete: 'off', spellcheck: 'false', inputmode: 'url' });
+  const scriptBox = el('textarea', { class: 'input mono script-box', id: 'relay-script', readonly: true, rows: 8, spellcheck: 'false' });
+  const scriptDetails = el('details', { class: 'sub' }, el('summary', {}, 'スクリプトの中身を見る'), scriptBox);
+  if (RELAY_KEY_RE.test(st.google.relayKey || '')) scriptBox.value = relayScript(st.google.relayKey);
+  // 合言葉（鍵）は最初の1回だけ作る。作り直すとスクリプトと合わなくなるため、あれば使い回す
+  const ensureKey = async () => {
+    if (!RELAY_KEY_RE.test(getSettings().google.relayKey || '')) { await saveSettings({ google: { relayKey: newRelayKey() } }); await pushShared().catch(() => {}); }
+    return getSettings().google.relayKey; // ほかの端末で設定済みだった場合は、その合言葉に置き換わる
+  };
+  const copyScript = async () => {
+    const text = relayScript(await ensureKey());
+    scriptBox.value = text;
+    try { await navigator.clipboard.writeText(text); toast('スクリプトをコピーしました。手順3で貼り付けます。', 'ok', 6000); }
+    catch { scriptDetails.open = true; scriptBox.focus(); scriptBox.select(); toast('自動でコピーできませんでした。「スクリプトの中身を見る」の欄を全部選んで、コピーしてください。', 'warn', 9000); }
+  };
+  const saveRelay = async () => {
+    const url = relayUrl.value.trim();
+    if (!RELAY_URL_RE.test(url)) { toast('URLは「https://script.google.com/macros/s/…/exec」の形です。デプロイの画面に出た「ウェブアプリ」のURLを、そのままコピーして貼り付けてください。', 'error', 10000); return; }
+    const k = await ensureKey();
+    await saveSettings({ google: { relayUrl: url, relayAt: Date.now(), autoCalendar: gAuto.checked }, privacy: { calendarSummary: gSum.checked } });
+    await pushShared().catch(() => {});
+    try {
+      const j = await relayCall('ping', {}, { url, key: k });
+      S.status.google = true;
+      toast(`つながりました。会議の予定は、カレンダー「${j.calendar || '既定'}」に自動で登録されます。`, 'ok', 9000);
+      flushCalendarPending().catch(() => {});
+    } catch (e) { toast(errorMessage(e), 'error', 12000); }
+    render();
+  };
+  const relayOn = relayReady(st);
   const gClient = inp(st.google.clientId, { placeholder: '….apps.googleusercontent.com' });
   const gAcc = inp(st.google.account, { placeholder: '例：自分のGmailアドレス', type: 'email' });
-  const gAuto = el('input', { type: 'checkbox', checked: st.google.autoCalendar });
-  const gSum = el('input', { type: 'checkbox', checked: st.privacy.calendarSummary });
+  const link = (href, text) => el('a', { href, target: '_blank', rel: 'noopener' }, text);
   wrap.appendChild(section('Googleカレンダー',
-    f('OAuthクライアントID', gClient, '未設定の場合は、会議ごとに「カレンダー登録」で登録画面を開く方式になります。'),
-    f('登録するアカウント', gAcc),
+    el('p', { class: `status-line ${relayOn ? (relayHealthy() ? 'ok' : 'warn') : ''}`, id: 'relay-state' }, relayOn ? (relayHealthy() ? '自動登録：設定済み（サインイン不要）' : '自動登録：設定済み・直近の登録に失敗（「保存してつながるか確認」で原因を表示します）') : '自動登録：未設定'),
+    el('p', { class: 'small' }, '録音した会議を、Googleカレンダーに自動で登録します。最初に一度だけ、下の手順で「自動登録」を設定してください（5分ほど）。設定すると、サインインが切れることはなく、スマホで保存したときにも、その場で登録されます。ほかの端末には、OneDriveにサインインすると自動で引き継がれます。'),
+    el('ol', { class: 'howto' },
+      el('li', {}, '下の「スクリプトをコピー」を押します。', el('div', { class: 'row' }, el('button', { class: 'btn', type: 'button', id: 'btn-copy-relay', onclick: copyScript }, 'スクリプトをコピー'))),
+      el('li', {}, link('https://script.new', '🔗 script.new'), ' を開きます（カレンダーを使うGoogleアカウントで開きます。新しいスクリプトの画面が開きます）。'),
+      el('li', {}, '最初から書かれている内容をすべて消して、コピーした内容を貼り付け、💾（保存）を押します。上の「無題のプロジェクト」を押して、「AI会議補助 カレンダー登録」などの名前にしておくと、あとで分かりやすくなります。'),
+      el('li', {}, '右上の「デプロイ」→「新しいデプロイ」を押し、「種類の選択」の横の⚙（歯車）→「ウェブアプリ」を選びます。次のとおりにして「デプロイ」を押します。',
+        el('ul', {}, el('li', {}, '次のユーザーとして実行：自分'), el('li', {}, 'アクセスできるユーザー：全員'))),
+      el('li', {}, '「アクセスを承認」→ 自分のアカウントを選びます。「このアプリはGoogleで確認されていません」と出たら、「詳細」→「（プロジェクト名）（安全ではないページ）に移動」を押し、カレンダーの項目にチェックを入れて（「すべて選択」があれば押して）「続行」または「許可」を押します。自分で作ったスクリプトなので、問題ありません。'),
+      el('li', {}, '表示された「ウェブアプリ」のURL（https://script.google.com/macros/s/…/exec）をコピーして下の欄に貼り付け、「保存してつながるか確認」を押します。')),
+    scriptDetails,
+    f('ウェブアプリのURL', relayUrl),
     el('label', { class: 'check' }, gAuto, '録音した会議を自動で登録する'),
     el('label', { class: 'check' }, gSum, 'カレンダーに要約・決定事項・ToDoを書く（「機密」の会議は書きません）'),
     el('div', { class: 'row' },
-      el('button', { class: 'btn primary', type: 'button', onclick: async () => { await saveSettings({ google: { clientId: gClient.value.trim(), account: gAcc.value.trim(), autoCalendar: gAuto.checked }, privacy: { calendarSummary: gSum.checked } }); await pushShared(); if (gClient.value.trim()) { try { await googleLogin(gClient.value.trim(), gAcc.value.trim()); S.status.google = true; toast('Googleカレンダーを連携しました', 'ok'); } catch (e) { toast(errorMessage(e), 'error'); } } render(); } }, '保存して連携'),
-      st.google.clientId ? el('button', { class: 'btn ghost', type: 'button', onclick: async () => { await googleLogout(); S.status.google = false; render(); } }, '連携を解除') : null)));
+      el('button', { class: 'btn primary', type: 'button', id: 'btn-save-relay', onclick: saveRelay }, '保存してつながるか確認'),
+      relayOn ? el('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (!(await confirmDialog('自動登録をやめますか？（スクリプトは、Googleの側に残ります。不要なら、Apps Scriptの画面で削除してください）', { ok: 'やめる' }))) return; await saveSettings({ google: { relayUrl: '', relayAt: Date.now() } }); await pushShared().catch(() => {}); S.status.google = await googleTokenValid(); render(); } }, '自動登録をやめる') : null),
+    el('p', { class: 'muted small' }, '「アクセスできるユーザー」を「全員」にしますが、合言葉（スクリプトの中のKEY）を知らない人は、何もできません。合言葉は、このアプリとスクリプトの中にだけあります。スクリプトは、このアプリが送った会議の予定を登録・更新することと、「予定から取り込む」のために前後の予定を読むことだけを行います。'),
+    el('details', { class: 'sub legacy', open: !!st.google.clientId && !relayOn },
+      el('summary', {}, '従来の方法（Googleにサインインして登録。約1時間でサインインが切れます）'),
+      el('p', { class: 'muted small' }, '自動登録を設定した場合、こちらは使いません。会社のGoogle Workspaceで「全員」を選べない場合などに使います。'),
+      f('OAuthクライアントID', gClient, '未設定で自動登録も使わない場合は、会議ごとに「カレンダー登録」で登録画面を開く方式になります。'),
+      f('登録するアカウント', gAcc),
+      el('div', { class: 'row' },
+        el('button', { class: 'btn', type: 'button', onclick: async () => { await saveSettings({ google: { clientId: gClient.value.trim(), account: gAcc.value.trim(), autoCalendar: gAuto.checked }, privacy: { calendarSummary: gSum.checked } }); await pushShared(); if (gClient.value.trim()) { try { await googleLogin(gClient.value.trim(), gAcc.value.trim()); S.status.google = true; toast('Googleカレンダーを連携しました', 'ok'); } catch (e) { toast(errorMessage(e), 'error'); } } render(); } }, '保存して連携'),
+        st.google.clientId ? el('button', { class: 'btn ghost', type: 'button', onclick: async () => { await googleLogout(); S.status.google = relayReady(); render(); } }, '連携を解除') : null))));
 
   // サインインの自動更新
   const renew = el('input', { type: 'checkbox', id: 'set-auto-renew', checked: st.connection.autoRenew !== false });
   renew.addEventListener('change', async () => { await saveSettings({ connection: { autoRenew: renew.checked } }); toast('保存しました', 'ok'); if (renew.checked) keepConnections({ startup: true }); });
   wrap.appendChild(section('サインインの自動更新',
-    el('label', { class: 'check' }, renew, 'OneDrive・Googleカレンダーのサインインを、切れる前に自動でつなぎ直す'),
-    el('p', { class: 'muted small' }, 'ブラウザだけで動くアプリは、サービス側の決まりで、OneDriveは約24時間、Googleカレンダーは約1時間でサインインが切れます。この設定を入れておくと、アプリを開いたときと、開いている間に、画面を出さずにつなぎ直します。端末によっては、アプリを開いた直後に画面が一瞬切り替わることがあります。ブラウザ側でMicrosoft・Googleからサインアウトした場合は、もう一度サインインが必要です。')));
+    el('label', { class: 'check' }, renew, 'OneDriveのサインインを、切れる前に自動でつなぎ直す'),
+    el('p', { class: 'muted small' }, 'ブラウザだけで動くアプリは、サービス側の決まりで、OneDriveのサインインが約24時間で切れます。この設定を入れておくと、アプリを開いたときと、開いている間に、画面を出さずにつなぎ直します。端末によっては、アプリを開いた直後に画面が一瞬切り替わることがあります。ブラウザ側でMicrosoftからサインアウトした場合は、もう一度サインインが必要です。Googleカレンダーを従来の方法（約1時間で切れます）で使う場合も、同じようにつなぎ直します。自動登録なら、つなぎ直しは要りません。')));
 
   // ほかの端末（スマホなど）を設定する
   const withKey = el('input', { type: 'checkbox', checked: true });
@@ -2252,6 +2336,7 @@ function viewSettings() {
   const devName = inp(st.deviceName);
   const poll = inp(st.sync.pollSec, { type: 'number', min: '3', max: '60' });
   const autoMin = el('input', { type: 'checkbox', id: 'set-auto-minutes', checked: !!(st.minutes && st.minutes.auto) });
+  const skipSil = el('input', { type: 'checkbox', id: 'set-skip-silence', checked: st.transcript.skipSilence !== false });
   const audioFmt = el('select', { class: 'input', id: 'set-audio-format' },
     [['m4a', 'M4A（圧縮して小さくする。スマホやPCの標準のプレーヤーで再生できます）'], ['wav', 'WAV（圧縮しない。大きさは約5倍）']].map(([v, label]) => el('option', { value: v, selected: (st.recording.audioFormat || 'm4a') === v }, label)));
   const trSel = el('select', { class: 'input', id: 'set-transcribe' },
@@ -2266,6 +2351,7 @@ function viewSettings() {
     el('label', { class: 'check' }, auto1, '録音を終了したら、確認なしで①（保存・書き起こし）を始める（外すと、終了後に「保存して書き起こす」か「破棄」を選びます）'),
     f('録音を始めたときの画面', dark, '黒い画面では、2回タップで操作が出ます。録音が止まったときだけ、明るくして振動で知らせます。'),
     f('ケバ取り', filler),
+    el('label', { class: 'check' }, skipSil, '2秒以上の無音は、Geminiに送らない（書き起こしが速く・安くなります。時刻は録音の時刻のまま。ごく小さな声が抜ける場合は外してください）'),
     f('定型句（1行に1つ）', phrases),
     f('OneDriveに保存する録音データの形式', audioFmt, 'M4Aは、1時間の録音で約20MB（WAVは約115MB）です。保存にかかる時間と通信量が減ります。端末によっては約40MBになります（16kHzのまま圧縮できない端末）。圧縮に対応していない端末や、圧縮後の確認に失敗したときは、自動でWAVで保存します。書き起こしは、圧縮する前の音声で行います（ほかの端末が書き起こす場合は、圧縮した音声を使います）。'),
     f('書き起こしを行う端末', trSel, 'スマホは保存だけにすると、画面をつけておく時間が短くなります。書き起こしは、PCでこのアプリを開いている間に自動で行われます。'),
@@ -2277,7 +2363,7 @@ function viewSettings() {
         await saveSettings({
           deviceName: devName.value.trim() || st.deviceName,
           recording: { highpass: hp.checked, noiseSuppression: ns.checked, autoGainControl: agc.checked, echoCancellation: ec.checked, holdToStop: hold.checked, autoSave: auto1.checked, darkOnStart: dark.value, audioFormat: audioFmt.value },
-          transcript: { fillerLevel: filler.value },
+          transcript: { fillerLevel: filler.value, skipSilence: skipSil.checked },
           memo: { phrases: phrases.value.split('\n').map((x) => x.trim()).filter(Boolean) },
           sync: { pollSec: Math.max(3, Number(poll.value) || 5), transcribe: trSel.value },
           minutes: { auto: autoMin.checked },
@@ -2299,13 +2385,18 @@ function viewSettings() {
       el('label', { class: 'btn' }, '設定を読み込む', el('input', { type: 'file', accept: 'application/json', class: 'hidden', onchange: importSettings })),
       el('button', { class: 'btn danger', type: 'button', onclick: wipeLocal }, '端末内のデータを消去'))));
 
-  wrap.appendChild(el('p', { class: 'muted small center' }, `端末ID：${st.deviceId}　／　AI会議録音＆OneDrive自動議事録 v${APP_VERSION.replace(/\.0$/, '')}`));
+  wrap.appendChild(el('p', { class: 'muted small center' }, `端末ID：${st.deviceId}　／　AI会議補助 v${APP_VERSION.replace(/\.0$/, '')}`));
   return wrap;
 }
 
 async function pushShared() {
   if (!S.status.ms) return;
-  try { await od.uploadJson(od.joinPath(rootPath(), '_app', 'settings.json'), sharedPart()); } catch { /* 次回 */ }
+  try {
+    const p = od.joinPath(rootPath(), '_app', 'settings.json');
+    // ほかの端末が、あとからカレンダーの自動登録を設定していたら、それを残す
+    if (await mergeNewerRelay(await od.readJson(p).catch(() => null))) { S.status.google = S.status.google || relayReady(); renderHeader(); }
+    await od.uploadJson(p, sharedPart());
+  } catch { /* 次回 */ }
 }
 
 async function exportSettings() {

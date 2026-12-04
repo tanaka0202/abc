@@ -2,7 +2,7 @@
 // 各手順の完了を session.steps に記録し、失敗しても「再試行」で続きから再開できる。
 import * as od from './onedrive.js';
 import * as ai from './gemini.js';
-import { upsertEvent } from './gcal.js';
+import { upsertEvent, relayReady } from './gcal.js';
 import { googleEnsure } from './auth.js';
 import { getChunks, putSession, getSession, listSessions, getFiles, putFile, deleteChunks, deleteFile, deleteSessionRecord, addChunk } from './db.js';
 import { getSettings } from './settings.js';
@@ -11,6 +11,7 @@ import * as tp from './textproc.js';
 import * as vocab from './vocab.js';
 import { getMyMemos, flushMemos, combine, clearMyMemos } from './memos.js';
 import { pcmBlobFromChunks, wavFromPcmBlob, wavSlice, parseWav, SAMPLE_RATE } from './wav.js';
+import * as sp from './speech.js';
 import { encodeM4a, decodeM4aToPcm } from './audiocodec.js';
 import { logKaizen } from './usage.js';
 import { AppError, folderNameFor, fmtDateTime, fmtTime, blobToBase64, safeFileName, uuid, errorMessage, isMobile } from './util.js';
@@ -453,7 +454,7 @@ export async function importAudioFile(file, info) {
   return session;
 }
 
-const OVERLAP_SEC = 15;
+const OVERLAP_SEC = 8; // 区切りの前後の重なり（話者をそろえるため）。無音を除く場合は「話している時間」で8秒
 
 /** 書き起こし専用モデルが使えない（未提供・仕様変更）と判断できるエラーか */
 const modelUnavailable = (e) => e && e.status >= 400 && e.status < 500 && ![401, 402, 403, 429].includes(e.status);
@@ -508,42 +509,92 @@ export function parallelSlices() {
 async function transcribe(session, pcm, { onProgress, signal }) {
   const st = getSettings();
   const duration = pcm.size / 2 / SAMPLE_RATE;
-  // 区切りは最長10分（スマホのメモリ対策）。前後15秒を重ねて切り出し、話者をそろえる
-  const chunkSec = Math.max(1, Math.min(25, Number(st.gemini.chunkMinutes) || 10)) * 60;
-  const plan = tp.planSlices(duration, chunkSec, session.levels || [], OVERLAP_SEC);
   const terms = vocab.termsFor(session.projectId);
   const diarization = session.diarization !== false && st.transcript.diarization !== false;
   const state = { useGeneral: false, emptyRetries: 0 };
-  // 区切りを同時に複数送って、待ち時間を縮める（結果は元の順に並べる）。スマホはメモリを考えて控えめにする
-  const conc = Math.min(plan.length, parallelSlices());
-  const results = new Array(plan.length);
-  let next = 0;
-  let done = 0;
-  let failed = false;
-  const worker = async () => {
-    for (;;) {
-      const i = next++;
-      if (i >= plan.length || failed) return;
-      if (signal && signal.aborted) throw new AppError('中止しました。');
-      const c = plan[i];
-      const opts = {
-        chunkIndex: i, offsetSec: c.sliceStart, durSec: c.sliceEnd - c.sliceStart, diarization,
-        vocab: terms.map((t) => t.correct), participants: session.participants, sessionId: session.id, signal,
-      };
-      const silent = tp.isSilent(session.levels, c.sliceStart, c.sliceEnd);
-      try {
-        const segs = await transcribeSlice(wavSlice(pcm, c.sliceStart, c.sliceEnd), opts, { silent, state, session });
-        results[i] = { ...c, segs };
-      } catch (e) {
-        failed = true;
-        throw e;
-      }
-      done++;
-      if (!failed) await progress(session, onProgress, 'transcribe', `書き起こしています（${done}/${plan.length}）`, (done / plan.length) * 0.88);
+
+  // 長い無音（2秒以上）は送らない：録音全体の音量を20ミリ秒ごとに調べ、話している区間だけを送る（設定で切り替え可）
+  let speech = null;
+  if (st.transcript.skipSilence !== false) {
+    await progress(session, onProgress, 'transcribe', '音声を調べています（長い無音を除きます）', 0);
+    try {
+      const sr = sp.speechIntervals(await sp.frameLevels(pcm));
+      if (sr.keep.length && sp.keptLength(sr.keep) >= 0.5) speech = sr;
+    } catch (e) {
+      await logKaizen('fallback', `「${session.title}」で無音の検出に失敗したため、無音を除かずに送りました（${errorMessage(e)}）`).catch(() => {});
     }
+  }
+
+  // 区切りの計画：1回に送る長さを、Gemini の1分あたりの上限に収まる長さ（Tier 1で約4分半）にする。
+  // 最長でも10分＋重なり（スマホのメモリ対策）、7分（1回に送れる大きさの上限）まで
+  const planFor = async () => {
+    const maxSend = Math.min(await ai.maxSliceSec(), 420);
+    const cfgSec = Math.max(1, Math.min(25, Number(st.gemini.chunkMinutes) || 10)) * 60;
+    if (speech) {
+      const maxSendSec = Math.max(60, Math.min(cfgSec + 2 * OVERLAP_SEC, maxSend));
+      return sp.planSpeechSlices(speech.keep, duration, { maxSendSec, overlapSec: OVERLAP_SEC, levels: session.levels || [] });
+    }
+    const chunkSec = Math.max(60, Math.min(cfgSec, maxSend - 2 * OVERLAP_SEC));
+    return tp.planSlices(duration, chunkSec, session.levels || [], OVERLAP_SEC);
   };
-  await progress(session, onProgress, 'transcribe', `書き起こしています（0/${plan.length}）`, 0);
-  await Promise.all(Array.from({ length: conc }, worker));
+
+  const runPlan = async (plan) => {
+    // 区切りを同時に複数送って、待ち時間を縮める（結果は元の順に並べる）。送る速さは、1分あたりの上限に合わせて自動で調整される
+    const conc = Math.min(plan.length, parallelSlices());
+    const results = new Array(plan.length);
+    let next = 0;
+    let done = 0;
+    let failed = false;
+    const label = () => `書き起こしています（${done}/${plan.length}）`;
+    const onWait = (sec) => {
+      if (!failed) progress(session, onProgress, 'transcribe', `${label()}　Geminiの1分あたりの上限に合わせて、あと${sec}秒ほど待っています`, (done / plan.length) * 0.88);
+    };
+    const worker = async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= plan.length || failed) return;
+        if (signal && signal.aborted) throw new AppError('中止しました。');
+        const c = plan[i];
+        // 無音を除く場合は、話している部分だけをつないで送り、返ってきた時刻を録音の時刻に戻す
+        const cw = c.keep ? sp.condensedWav(pcm, c.keep) : null;
+        const opts = {
+          chunkIndex: i, offsetSec: cw ? 0 : c.sliceStart, durSec: cw ? cw.sendSec : c.sliceEnd - c.sliceStart, diarization,
+          vocab: terms.map((t) => t.correct), participants: session.participants, sessionId: session.id, signal, onWait,
+        };
+        const silent = tp.isSilent(session.levels, c.sliceStart, c.sliceEnd);
+        try {
+          let segs = await transcribeSlice(cw ? cw.wav : wavSlice(pcm, c.sliceStart, c.sliceEnd), opts, { silent, state, session });
+          if (cw) segs = sp.remapSegments(segs, cw.map);
+          results[i] = { ...c, segs };
+        } catch (e) {
+          failed = true;
+          throw e;
+        }
+        done++;
+        if (!failed) await progress(session, onProgress, 'transcribe', label(), (done / plan.length) * 0.88);
+      }
+    };
+    await progress(session, onProgress, 'transcribe', label(), 0);
+    await Promise.all(Array.from({ length: conc }, worker));
+    return results;
+  };
+
+  let results;
+  let plan;
+  for (let round = 0; ; round++) {
+    plan = await planFor();
+    try {
+      results = await runPlan(plan);
+      break;
+    } catch (e) {
+      // 1回に送る量が、実際の上限より大きかった（Geminiから上限の値を知らされた）：区切りを短くして、最初からやり直す
+      if (e.code === 'too_big' && round === 0) {
+        await logKaizen('fallback', `「${session.title}」の書き起こしで、1回に送る量がGeminiの1分あたりの上限（${e.limit}トークン）を超えたため、区切りを短くしてやり直しました`).catch(() => {});
+        continue;
+      }
+      throw e;
+    }
+  }
   const stitched = tp.stitchChunks(results);
   let segs = tp.mergeSegments(stitched.segments.map((x, i) => ({ ...x, id: i })));
   session.speakerLinks = stitched.linked;
@@ -558,6 +609,7 @@ async function transcribe(session, pcm, { onProgress, signal }) {
     const notes = vocab.speakersFor(session.projectId).map((s) => `${s.name}${s.role ? `（${s.role}）` : ''}`).join('、');
     const res = await ai.refineTranscript(segs, {
       terms, participants: session.participants, speakerNotes: notes, sessionId: session.id, signal,
+      onWait: (sec) => progress(session, onProgress, 'refine', `単語帳を使って用語を補正しています　Geminiの1分あたりの上限に合わせて、あと${sec}秒ほど待っています`, 0.9),
     });
     mapping = res.mapping || {};
     const r = tp.applyCorrections(segs, res.corrections);
@@ -574,6 +626,9 @@ async function transcribe(session, pcm, { onProgress, signal }) {
     segments: segs, mapping, corrections: applied, createdAt: Date.now(),
     model: useGeneral ? st.gemini.textModel : st.gemini.transcribeModel,
     chunks: plan.length, speakerLinks: stitched.linked, emptyRetries: state.emptyRetries,
+    // 無音を除いて送った場合：送った長さと、除いた長さ（秒）
+    sentSec: speech ? Math.round(sp.keptLength(speech.keep)) : Math.round(duration),
+    skippedSilenceSec: speech ? Math.round(speech.removedSec) : 0,
   };
   await putSession(session);
   await saveTranscriptFiles(session);
@@ -619,7 +674,26 @@ export async function tryCalendar(session, minutesData = null) {
   const st = getSettings();
   const ev = calendarEvent(session, minutesData);
   session.calendarUrl = tp.calendarTemplateUrl(ev, st.google.account);
-  if (!st.google.clientId || !st.google.autoCalendar) { await putSession(session); return false; }
+  if (!st.google.autoCalendar) { await putSession(session); return false; }
+  // おすすめの方式：Apps Script に登録を任せる（サインイン不要。スマホからでも保存した時点で登録できる）
+  if (relayReady(st)) {
+    try {
+      const res = await upsertEvent(session.id, ev);
+      session.eventId = res && res.id;
+      session.calendarPending = false;
+      session.calendarError = null;
+      session.steps = { ...(session.steps || {}), calendar: true };
+      await putSession(session);
+      return true;
+    } catch (e) {
+      // 通信できないなどで登録できなかった：保留にして、あとで自動で登録し直す
+      session.calendarPending = true;
+      session.calendarError = errorMessage(e);
+      await putSession(session);
+      return false;
+    }
+  }
+  if (!st.google.clientId) { await putSession(session); return false; }
   // サインインが切れていたら、画面を出さずにつなぎ直す。できなければ保留にして、つながったときに登録する
   if (!(await googleEnsure(st.google.clientId, st.google.account).catch(() => false))) { session.calendarPending = true; await putSession(session); return false; }
   const res = await upsertEvent(session.id, ev);
@@ -658,6 +732,7 @@ export async function runStep2(session, { onProgress, signal } = {}) {
       carryover: carry, memos: memoLines,
       transcriptText: segs.map((s) => `[${fmtTime(s.start)}] ${s.speaker}: ${s.text}`).join('\n'),
       materials, signal,
+      onWait: (sec) => progress(session, onProgress, 'minutes', `議事録を作成しています　Geminiの1分あたりの上限に合わせて、あと${sec}秒ほど待っています`, 0.3),
     };
     let raw;
     try {

@@ -5,25 +5,29 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!-- 通信先を Google（Gemini・カレンダー）と Microsoft（OneDrive）に限定する。
        frame-src：サインインの自動更新で使う見えない枠は、このアプリ自身と、Microsoft・Googleのサインイン画面だけを開ける -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: https://*.1drv.com https://*.onedrive.com https://*.sharepoint.com https://*.livefilestore.com https://*.microsoftpersonalcontent.com https://*.live.com; connect-src 'self' https://generativelanguage.googleapis.com https://www.googleapis.com https://graph.microsoft.com https://login.microsoftonline.com https://*.1drv.com https://*.onedrive.com https://*.sharepoint.com https://*.livefilestore.com https://*.microsoftpersonalcontent.com https://*.live.com; worker-src 'self'; frame-src 'self' https://login.microsoftonline.com https://login.live.com https://accounts.google.com; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: https://*.1drv.com https://*.onedrive.com https://*.sharepoint.com https://*.livefilestore.com https://*.microsoftpersonalcontent.com https://*.live.com; connect-src 'self' https://generativelanguage.googleapis.com https://www.googleapis.com https://script.google.com https://script.googleusercontent.com https://graph.microsoft.com https://login.microsoftonline.com https://*.1drv.com https://*.onedrive.com https://*.sharepoint.com https://*.livefilestore.com https://*.microsoftpersonalcontent.com https://*.live.com; worker-src 'self'; frame-src 'self' https://login.microsoftonline.com https://login.live.com https://accounts.google.com; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="referrer" content="strict-origin-when-cross-origin">
-  <meta name="theme-color" content="#0f172a">
-  <title>AI会議録音＆OneDrive自動議事録</title>
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#191c22" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <title>AI会議補助</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
   <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo" aria-hidden="true">●</span>
-      <span class="brand-name">会議録音・議事録</span>
-      <span id="app-ver" class="ver"></span>
-    </div>
-    <div id="status" class="status" aria-live="polite"></div>
-  </header>
-  <nav id="nav" class="nav" aria-label="画面の切り替え"></nav>
+  <div class="appbar">
+    <header class="topbar">
+      <div class="brand">
+        <img class="logo" src="icons/icon.svg" alt="" width="28" height="28">
+        <span class="brand-name">AI会議補助</span>
+        <span id="app-ver" class="ver"></span>
+      </div>
+      <div id="status" class="status" aria-live="polite"></div>
+    </header>
+    <nav id="nav" class="nav" aria-label="画面の切り替え"></nav>
+  </div>
   <main id="main" class="main"><p class="muted">読み込み中…</p></main>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <noscript>このアプリを使うには JavaScript を有効にしてください。</noscript>

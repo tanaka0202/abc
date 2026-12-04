@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS = {
     minutesModel: 'gemini-3.8-flash',
     language: 'ja-JP',
     chunkMinutes: 10,              // 区切りの長さ。話者分離は1回30分まで。スマホのメモリを考えて10分
+    tier: '1',                     // Geminiの利用段階（Tier）。'1'：書き起こしは1分あたり1万トークンまで／'2'：Tier 2以上（10万）
   },
   onedrive: {
     clientId: '',
@@ -23,6 +24,9 @@ export const DEFAULT_SETTINGS = {
     account: '',                   // 例: 自分のGmailアドレス（ログインのヒント）
     calendarId: 'primary',
     autoCalendar: true,
+    relayUrl: '',                  // 自動登録（Apps Script のウェブアプリ）のURL
+    relayKey: '',                  // 自動登録の合言葉（この端末で作り、スクリプトに書き込む）
+    relayAt: 0,                    // 自動登録の設定を変えた時刻（端末間で、新しいほうを使う）
   },
   recording: {
     highpass: true,
@@ -37,6 +41,7 @@ export const DEFAULT_SETTINGS = {
   transcript: {
     fillerLevel: 'standard',       // 'none' | 'standard'
     diarization: true,
+    skipSilence: true,             // 2秒以上の無音は Gemini に送らない（速く・安くなる。時刻は録音の時刻に戻す）
   },
   memo: {
     phrases: ['決定', '要確認', '次回までに対応', '資料共有待ち', '要再検討', '異議なし'],
@@ -67,9 +72,9 @@ export const DEFAULT_SETTINGS = {
 
 // 2台で共有してよい項目（APIキー・トークン・端末情報は含めない）
 const SHARED_KEYS = [
-  ['gemini', 'transcribeModel'], ['gemini', 'textModel'], ['gemini', 'minutesModel'], ['gemini', 'language'], ['gemini', 'chunkMinutes'],
-  ['google', 'clientId'], ['google', 'account'], ['google', 'calendarId'], ['google', 'autoCalendar'],
-  ['transcript', 'fillerLevel'], ['transcript', 'diarization'],
+  ['gemini', 'transcribeModel'], ['gemini', 'textModel'], ['gemini', 'minutesModel'], ['gemini', 'language'], ['gemini', 'chunkMinutes'], ['gemini', 'tier'],
+  ['google', 'clientId'], ['google', 'account'], ['google', 'calendarId'], ['google', 'autoCalendar'], ['google', 'relayUrl'], ['google', 'relayKey'], ['google', 'relayAt'],
+  ['transcript', 'fillerLevel'], ['transcript', 'diarization'], ['transcript', 'skipSilence'],
   ['memo', 'phrases'], ['privacy', 'calendarSummary'], ['budget', 'monthlyUsd'], ['minutes', 'auto'],
 ];
 
@@ -113,13 +118,37 @@ export function sharedPart(s = current) {
 }
 
 /** OneDrive上の共有設定を取り込む（端末固有・秘密の項目は無視） */
-export async function applyShared(shared) {
-  if (!shared || typeof shared !== 'object') return current;
+const RELAY_KEYS = new Set(['relayUrl', 'relayKey', 'relayAt']);
+
+/** 共有設定から、この端末に取り込む内容を決める（純粋な関数） */
+export function sharedPatch(shared, cur = current) {
   const patch = {};
+  if (!shared || typeof shared !== 'object') return patch;
+  // カレンダー自動登録の設定は、あとから変えたほうを使う（設定していない端末の空欄で、設定済みの端末を上書きしないため）
+  const relayNewer = !!(shared.google && Number(shared.google.relayAt || 0) > Number((cur.google && cur.google.relayAt) || 0));
   for (const [a, b] of SHARED_KEYS) {
+    if (a === 'google' && RELAY_KEYS.has(b) && !relayNewer) continue;
     if (shared[a] && b in shared[a]) { patch[a] = patch[a] || {}; patch[a][b] = shared[a][b]; }
   }
-  return saveSettings(patch);
+  return patch;
+}
+
+export async function applyShared(shared) {
+  if (!shared || typeof shared !== 'object') return current;
+  return saveSettings(sharedPatch(shared, current));
+}
+
+/** 書き込む前に：OneDrive側のカレンダー自動登録の設定のほうが新しければ、先に取り込む（古い空欄で上書きしないため） */
+export async function mergeNewerRelay(shared) {
+  const g = shared && shared.google;
+  if (!g || !(Number(g.relayAt || 0) > Number(current.google.relayAt || 0))) return false;
+  await saveSettings({ google: { relayUrl: g.relayUrl || '', relayKey: g.relayKey || '', relayAt: Number(g.relayAt) } });
+  return true;
+}
+
+/** 共有設定と、この端末の設定が食い違うか（取り込んだあとも違えば、この端末のほうが新しいので書き戻す） */
+export function sharedDiffers(shared, s = current) {
+  return JSON.stringify(sharedPart(s)) !== JSON.stringify(sharedPart(shared && typeof shared === 'object' ? shared : {}));
 }
 
 /** 設定状況のチェック（初回設定の案内に使う） */
@@ -128,6 +157,7 @@ export function setupStatus(s = current) {
     gemini: !!(s.gemini.apiKey && s.gemini.paidConfirmed),
     geminiKeyOnly: !!(s.gemini.apiKey && !s.gemini.paidConfirmed),
     onedrive: !!s.onedrive.clientId,
-    google: !!s.google.clientId,
+    google: !!(s.google.clientId || (s.google.relayUrl && s.google.relayKey)),
+    calendarRelay: !!(s.google.relayUrl && s.google.relayKey),
   };
 }

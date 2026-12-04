@@ -1,7 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="96" fill="#0f172a"/>
-  <rect x="206" y="96" width="100" height="190" rx="50" fill="#ffffff"/>
-  <path d="M156 236a100 100 0 0 0 200 0" fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round"/>
-  <path d="M256 336v56" stroke="#ffffff" stroke-width="28" stroke-linecap="round"/>
-  <circle cx="380" cy="392" r="44" fill="#dc2626"/>
+  <!-- AI会議補助：万年筆のペン先（書き留める） -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3c60"/>
+      <stop offset="1" stop-color="#18223a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <g transform="translate(274 240) rotate(40) scale(0.86) translate(-256 -262)">
+    <path d="M214 92H298V150C336 172 356 214 344 262L262 424Q256 434 250 424L168 262C156 214 176 172 214 150Z" fill="#f2ede3"/>
+    <path d="M214 150H298" stroke="#1d2943" stroke-width="10"/>
+    <circle cx="256" cy="252" r="19" fill="#1d2943"/>
+    <path d="M256 272V418" stroke="#1d2943" stroke-width="9" stroke-linecap="round"/>
+  </g>
+  <path d="M184 360C214 374 238 342 266 349S314 380 350 362" fill="none" stroke="#8fa9d8" stroke-width="11" stroke-linecap="round"/>
 </svg>

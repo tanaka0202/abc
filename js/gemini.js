@@ -1,6 +1,7 @@
 // Gemini API（課金を有効にしたプロジェクトのAPIキーでのみ動かす：REQ-8）
 import { getSettings } from './settings.js';
 import { logUsage } from './usage.js';
+import { kvGet, kvSet } from './db.js';
 import { AppError, blobToBase64, parseDuration, parseJsonLoose, sleep, fmtTime } from './util.js';
 import { templateById } from './textproc.js';
 
@@ -15,10 +16,157 @@ function requireReady() {
   return g;
 }
 
-async function generate(model, body, { kind, sessionId, audioSec = 0, signal } = {}) {
+// ---------------------------------------------------------------------------
+// 1分あたりの上限（レート制限）への対応
+// Geminiには、モデルごとに「1分あたりに送れる入力トークン数（TPM）」などの上限があり、利用段階（Tier）で決まる。
+// たとえばTier 1では、書き起こしのモデルは1分あたり1万トークン（音声でおよそ5分ぶん）まで。
+// アプリは、上限の95%を目安に送る量を調整し、それでも上限に当たったら、Geminiが示す秒数だけ待って続ける。
+// ---------------------------------------------------------------------------
+const windowMs = () => Number(globalThis.__mtgrecRateWindowMs) || 60000; // 1分（テストのときだけ短くする）
+const BUDGET = 0.95;                      // 上限の95%まで使う（超えた場合も、Geminiが示す秒数だけ待って自動で続けるので、失敗にはならない）
+const LEARN_TTL = 7 * 86400000;           // Geminiから知らされた上限を覚えておく期間
+const DEFAULT_AUDIO_TPS = 32;             // 音声1秒あたりのトークン数（Geminiの標準）。実際の値は応答から学ぶ
+const TRANSCRIBE_OVERHEAD = 300;          // 書き起こしの1回で、音声以外に数えられる分の見込み
+/** 書き起こしのモデルの、利用段階ごとの1分あたりの入力トークン数の上限 */
+export const TRANSCRIBE_TPM = { 1: 10000, 2: 100000 };
+const windows = new Map(); // モデル → { log: [{ t, tok }], blockedUntil }
+
+function win(model) {
+  let w = windows.get(model);
+  if (!w) { w = { log: [], blockedUntil: 0 }; windows.set(model, w); }
+  return w;
+}
+
+/** このモデルの1分あたりの入力トークン数の上限（分からなければ Infinity） */
+export async function tpmFor(model) {
+  const g = getSettings().gemini;
+  let tpm = Infinity;
+  if (model === g.transcribeModel) tpm = TRANSCRIBE_TPM[String(g.tier) === '2' ? 2 : 1];
+  const learned = ((await kvGet('gemini_limits', {})) || {})[model];
+  if (learned && learned.tpm > 0 && Date.now() - (learned.at || 0) < LEARN_TTL) tpm = Math.min(tpm, learned.tpm);
+  return tpm;
+}
+
+async function learnLimit(model, tpm) {
+  const all = (await kvGet('gemini_limits', {})) || {};
+  all[model] = { tpm, at: Date.now() };
+  await kvSet('gemini_limits', all);
+}
+
+/** 音声1秒あたりのトークン数（応答から学んだ値。なければGeminiの標準の32） */
+export async function audioTps() {
+  const r = Number(await kvGet('gemini_audio_tps', 0));
+  return r >= 10 && r <= 80 ? r : DEFAULT_AUDIO_TPS;
+}
+
+async function learnAudioRate(inTok, audioSec) {
+  if (!(audioSec >= 20) || !(inTok > 0)) return;
+  const v = Math.max(10, Math.min(80, (inTok - TRANSCRIBE_OVERHEAD / 3) / audioSec));
+  const old = Number(await kvGet('gemini_audio_tps', 0));
+  await kvSet('gemini_audio_tps', old >= 10 ? old * 0.7 + v * 0.3 : v);
+}
+
+/** 書き起こしの1回に送る音声の長さ（秒。前後の重なりを含む）の上限：1分あたりの上限に収まる長さ */
+export async function maxSliceSec() {
+  const g = getSettings().gemini;
+  const tpm = await tpmFor(g.transcribeModel);
+  if (!Number.isFinite(tpm)) return Infinity;
+  const rate = Math.max(await audioTps(), DEFAULT_AUDIO_TPS); // 見積もりは控えめに（少なくとも標準の32で）
+  return Math.max(60, Math.floor((tpm * BUDGET - TRANSCRIBE_OVERHEAD) / rate));
+}
+
+/** 送ってよくなるまで待つ（直近1分に送った量が上限の95%を超えるなら、空くまで待つ） */
+async function reserve(model, est, { signal, onWait }) {
+  const tpm = await tpmFor(model);
+  const w = win(model);
+  for (;;) {
+    if (signal && signal.aborted) throw new AppError('中止しました。');
+    const now = Date.now();
+    const span = windowMs();
+    // 送っている途中の分は、時間がたっても数え続ける（大きな音声は、送り終わるまでに時間がかかるため）
+    w.log = w.log.filter((e) => e.inFlight || now - e.t < span);
+    const used = w.log.reduce((n, e) => n + e.tok, 0);
+    let waitMs = 0;
+    if (w.blockedUntil > now) waitMs = w.blockedUntil - now;
+    else if (Number.isFinite(tpm) && w.log.length && used + est > tpm * BUDGET) {
+      const ends = w.log.filter((e) => !e.inFlight).map((e) => e.t + span - now);
+      waitMs = Math.max(300, (ends.length ? Math.min(...ends) : 1000) + 200);
+    }
+    if (!waitMs) {
+      const slot = { t: now, tok: est, inFlight: true };
+      w.log.push(slot);
+      return slot;
+    }
+    if (onWait) { try { onWait(Math.ceil(waitMs / 1000)); } catch { /* 無視 */ } }
+    await sleep(Math.min(waitMs, 5000)); // 5秒ごとに見直す（待ちの残り秒数の表示も更新する）
+  }
+}
+
+function release(model, slot) {
+  const w = win(model);
+  w.log = w.log.filter((e) => e !== slot);
+}
+
+/** 429（上限）の応答から、どの上限か・あと何秒待てばよいか・上限の値を読み取る */
+export function quotaInfo(j, msg) {
+  const det = (j && j.error && j.error.details) || [];
+  let retrySec = null;
+  let limit = null;
+  let metric = '';
+  let quotaId = '';
+  for (const d of det) {
+    const t = String(d['@type'] || '');
+    if (/RetryInfo/.test(t) && d.retryDelay != null) retrySec = parseFloat(String(d.retryDelay));
+    if (/QuotaFailure/.test(t)) {
+      for (const v of d.violations || []) {
+        metric = v.quotaMetric || metric;
+        quotaId = v.quotaId || quotaId;
+        if (v.quotaValue != null && Number(v.quotaValue) > 0) limit = Number(v.quotaValue);
+      }
+    }
+  }
+  const m1 = String(msg).match(/retry in\s*([\d.]+)\s*s/i);
+  if (retrySec == null && m1) retrySec = Number(m1[1]);
+  const m2 = String(msg).match(/limit:\s*(\d+)/i);
+  if (limit == null && m2) limit = Number(m2[1]);
+  const m3 = String(msg).match(/metric:\s*([\w./-]+)/i);
+  if (!metric && m3) metric = m3[1];
+  const text = `${quotaId} ${metric} ${msg}`;
+  const perDay = /PerDay|per day|per_day/i.test(text);
+  const perMinute = !perDay && (/PerMinute|per minute|per_minute/i.test(text) || (retrySec != null && retrySec <= 120));
+  const tokens = /token/i.test(`${quotaId} ${metric}`);
+  return { retrySec: Number.isFinite(retrySec) ? retrySec : null, limit, metric, quotaId, perDay, perMinute, tokens };
+}
+
+function dailyLimitError(msg) {
+  const err = new AppError('Geminiの1日あたりの利用回数の上限に達しました。上限は、日本時間の17時ごろ（3月〜11月の夏時間の間は16時ごろ）に戻ります。録音データは保存済みなので、その後に「① を再試行」を押してください。たびたび起きる場合は、Geminiの利用段階（Tier）を上げると上限が広がります（手順書7章）。' + (msg ? `（${msg}）` : ''));
+  err.status = 429;
+  err.code = 'daily_limit';
+  return err;
+}
+
+function tooBigError(est, limit) {
+  const err = new AppError(`1回に送る量（約${Math.round(est / 100) * 100}トークン）が、Geminiの1分あたりの上限（${limit}トークン）を超えています。`);
+  err.status = 429;
+  err.code = 'too_big';
+  err.limit = limit;
+  return err;
+}
+
+/**
+ * Geminiに送る。opts.estTokens：送る量の見込み（1分あたりの上限に合わせて送る速さを調整するため）。
+ * opts.onWait(秒)：上限のために待っている間に呼ぶ（進み具合の表示用）。
+ */
+async function generate(model, body, { kind, sessionId, audioSec = 0, signal, estTokens = 0, onWait } = {}) {
   const g = requireReady();
   let lastErr;
-  for (let attempt = 0; attempt < 5; attempt++) {
+  let attempt = 0;
+  let rateWaits = 0;
+  while (attempt < 5) {
+    const slot = await reserve(model, estTokens, { signal, onWait });
+    // Geminiが量を数え始めるのは、受け取り終えた時点。送り始めの時刻に、送り終わるまでの見込み（1MB/秒）を足して数える
+    const bodySize = typeof body === 'string' ? body.length : body instanceof Blob ? body.size : 0;
+    const arriveAt = Date.now() + Math.min((bodySize / 1e6) * 1000, windowMs() / 4);
     let r;
     try {
       r = await fetch(`${API}/models/${encodeURIComponent(model)}:generateContent`, {
@@ -28,22 +176,48 @@ async function generate(model, body, { kind, sessionId, audioSec = 0, signal } =
         signal,
       });
     } catch (e) {
+      release(model, slot);
       if (signal && signal.aborted) throw new AppError('中止しました。');
       lastErr = new AppError('Geminiに接続できませんでした（ネットワークを確認してください）。', { cause: e });
       await sleep(2000 * 2 ** attempt);
+      attempt++;
       continue;
     }
-    if (r.status === 429 || r.status === 500 || r.status === 503 || r.status === 504) {
+    slot.t = Math.min(arriveAt, Date.now());
+    slot.inFlight = false;
+    if (r.status === 429) {
+      release(model, slot); // 断られた分は、送った量に数えない
       const j = await r.json().catch(() => ({}));
       const msg = (j.error && j.error.message) || '';
-      lastErr = new AppError(r.status === 429
-        ? `Geminiの利用上限に達しました。クレジット・課金の設定を確認してください。（${msg}）`
-        : `Geminiが一時的に応答しません（${r.status}）。`);
-      lastErr.status = r.status;
       // 前払い残高が0ドルのとき、402ではなく 429「Your prepayment credits are depleted」で返る例がある
-      if (r.status === 429 && /prepay/i.test(msg)) throw prepayError();
-      if (r.status === 429 && /credit|billing|quota/i.test(msg) && attempt >= 1) break;
+      if (/prepay/i.test(msg)) throw prepayError();
+      const q = quotaInfo(j, msg);
+      if (q.perDay) throw dailyLimitError(msg);
+      if (q.perMinute && q.tokens && q.limit) {
+        await learnLimit(model, q.limit);
+        if (estTokens > q.limit * 0.95) throw tooBigError(estTokens, q.limit);
+      }
+      // 1分あたりの上限：Geminiが示す秒数だけ待って、同じ内容をもう一度送る（料金はかからない）
+      if ((q.perMinute || q.retrySec != null) && rateWaits < 12) {
+        rateWaits++;
+        const sec = Math.min(120, q.retrySec != null ? q.retrySec : 30);
+        const w = win(model);
+        w.blockedUntil = Math.max(w.blockedUntil, Date.now() + sec * 1000 + 500 + Math.random() * 1500);
+        continue;
+      }
+      lastErr = new AppError(`Geminiの利用上限に達しました。しばらく待ってから再試行してください。続く場合は、Google AI Studioの「Billing」で前払いの残高も確認してください。（${msg}）`);
+      lastErr.status = 429;
+      lastErr.code = 'rate';
+      if (attempt >= 1) break;
       await sleep(3000 * 2 ** attempt);
+      attempt++;
+      continue;
+    }
+    if (r.status === 500 || r.status === 503 || r.status === 504) {
+      lastErr = new AppError(`Geminiが一時的に応答しません（${r.status}）。`);
+      lastErr.status = r.status;
+      await sleep(3000 * 2 ** attempt);
+      attempt++;
       continue;
     }
     const j = await r.json().catch(() => ({}));
@@ -60,6 +234,8 @@ async function generate(model, body, { kind, sessionId, audioSec = 0, signal } =
       throw err;
     }
     const u = j.usageMetadata || {};
+    if (u.promptTokenCount > 0) slot.tok = u.promptTokenCount; // 見込みを、実際に数えられた量に置き換える
+    if (kind === 'transcribe') learnAudioRate(u.promptTokenCount, audioSec).catch(() => {});
     logUsage({
       model, kind, sessionId, audioSec,
       inTok: u.promptTokenCount || 0,
@@ -84,6 +260,14 @@ async function generate(model, body, { kind, sessionId, audioSec = 0, signal } =
   throw lastErr || new AppError('Geminiの処理に失敗しました。');
 }
 
+/** 送る量の見込み（文字数をそのままトークン数とみなす控えめな見積もり＋音声の分） */
+async function estimateTokens(system, parts, audioSec = 0) {
+  let n = String(system || '').length;
+  for (const p of parts || []) if (typeof p.text === 'string') n += p.text.length;
+  if (audioSec > 0) n += Math.ceil(audioSec * (await audioTps()));
+  return n;
+}
+
 const textOf = (cand) => ((cand.content && cand.content.parts) || [])
   .filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('');
 
@@ -102,11 +286,12 @@ async function generateJson(model, { system, parts, schema, thinkingLevel }, opt
       ...(withThinking && thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
     },
   });
+  const o = { ...opts, estTokens: await estimateTokens(system, parts, (opts && opts.audioSec) || 0) };
   let cand;
   try {
-    cand = await generate(model, build(true), opts);
+    cand = await generate(model, build(true), o);
   } catch (e) {
-    if (thinkingLevel && e.status === 400 && /thinking/i.test(e.apiMessage || '')) cand = await generate(model, build(false), opts);
+    if (thinkingLevel && e.status === 400 && /thinking/i.test(e.apiMessage || '')) cand = await generate(model, build(false), o);
     else throw e;
   }
   const raw = textOf(cand);
@@ -173,7 +358,7 @@ export function parseTranscribeParts(cand, chunkIndex, offsetSec, chunkDur) {
   return segs;
 }
 
-export async function transcribeChunk(wavBlob, { chunkIndex, offsetSec, durSec, diarization, vocab, sessionId, signal }) {
+export async function transcribeChunk(wavBlob, { chunkIndex, offsetSec, durSec, diarization, vocab, sessionId, signal, onWait }) {
   const g = requireReady();
   const data = await blobToBase64(wavBlob);
   const cfg = { languageCodes: [g.language || 'ja-JP'] };
@@ -184,7 +369,8 @@ export async function transcribeChunk(wavBlob, { chunkIndex, offsetSec, durSec, 
     data,
     `"}}]}],"generationConfig":${JSON.stringify({ audioTranscriptionConfig: cfg })}}`,
   );
-  const cand = await generate(g.transcribeModel, body, { kind: 'transcribe', sessionId, audioSec: durSec, signal });
+  const estTokens = Math.ceil(durSec * Math.max(await audioTps(), DEFAULT_AUDIO_TPS)) + TRANSCRIBE_OVERHEAD;
+  const cand = await generate(g.transcribeModel, body, { kind: 'transcribe', sessionId, audioSec: durSec, signal, estTokens, onWait });
   const segs = parseTranscribeParts(cand, chunkIndex, offsetSec, durSec);
   if (!segs.length) {
     const t = textOf(cand).trim();
@@ -194,7 +380,7 @@ export async function transcribeChunk(wavBlob, { chunkIndex, offsetSec, durSec, 
 }
 
 /** 書き起こし専用モデルが使えない場合の代替（汎用モデルに音声を渡す） */
-export async function transcribeChunkGeneral(wavBlob, { chunkIndex, offsetSec, durSec, vocab, participants, sessionId, signal }) {
+export async function transcribeChunkGeneral(wavBlob, { chunkIndex, offsetSec, durSec, vocab, participants, sessionId, signal, onWait }) {
   const g = requireReady();
   const data = await blobToBase64(wavBlob);
   const schema = {
@@ -223,7 +409,7 @@ export async function transcribeChunkGeneral(wavBlob, { chunkIndex, offsetSec, d
     parts: [{ inlineData: { mimeType: 'audio/wav', data } }, { text: 'この音声を書き起こしてください。' }],
     schema,
     thinkingLevel: 'low',
-  }, { kind: 'transcribe-general', sessionId, audioSec: durSec, signal }).catch((e) => {
+  }, { kind: 'transcribe-general', sessionId, audioSec: durSec, signal, onWait }).catch((e) => {
     if (e.code === 'empty') return { segments: [] };
     throw e;
   });
@@ -243,7 +429,7 @@ export async function transcribeChunkGeneral(wavBlob, { chunkIndex, offsetSec, d
 // ---------------------------------------------------------------------------
 // 用語の補正と、区切りをまたいだ話者のそろえ
 // ---------------------------------------------------------------------------
-export async function refineTranscript(segments, { terms, participants, speakerNotes, sessionId, signal }) {
+export async function refineTranscript(segments, { terms, participants, speakerNotes, sessionId, signal, onWait }) {
   const g = requireReady();
   const schema = {
     type: 'OBJECT',
@@ -285,7 +471,7 @@ export async function refineTranscript(segments, { terms, participants, speakerN
       '■書き起こし（id|話者ラベル|時刻|発言）：',
       lines,
     ].filter(Boolean).join('\n\n');
-    return generateJson(g.textModel, { system, parts: [{ text }], schema, thinkingLevel: 'low' }, { kind: 'refine', sessionId, signal });
+    return generateJson(g.textModel, { system, parts: [{ text }], schema, thinkingLevel: 'low' }, { kind: 'refine', sessionId, signal, onWait });
   }));
   for (const obj of outs) {
     for (const s of obj.speakers || []) if (s && s.label && !mapping[s.label]) mapping[s.label] = { speaker: s.speaker, name: (s.name || '').trim() };
@@ -383,7 +569,7 @@ export async function generateMinutes(ctx) {
     if (m.text) parts.push({ text: `■資料「${m.name}」：\n${m.text}` });
     else if (m.data) { parts.push({ text: `■資料「${m.name}」（添付）` }); parts.push({ inlineData: { mimeType: m.mimeType, data: m.data } }); }
   }
-  return generateJson(g.minutesModel, { system, parts, schema: MINUTES_SCHEMA }, { kind: 'minutes', sessionId: ctx.sessionId, signal: ctx.signal });
+  return generateJson(g.minutesModel, { system, parts, schema: MINUTES_SCHEMA }, { kind: 'minutes', sessionId: ctx.sessionId, signal: ctx.signal, onWait: ctx.onWait });
 }
 
 // ---------------------------------------------------------------------------
