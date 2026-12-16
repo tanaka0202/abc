@@ -3,7 +3,8 @@ import { getSettings } from './settings.js';
 import { logUsage } from './usage.js';
 import { kvGet, kvSet } from './db.js';
 import { AppError, blobToBase64, parseDuration, parseJsonLoose, sleep, fmtTime } from './util.js';
-import { templateById } from './textproc.js';
+import { templateById, pacificDay } from './textproc.js';
+export { pacificDay };
 
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -139,10 +140,51 @@ export function quotaInfo(j, msg) {
 }
 
 function dailyLimitError(msg) {
-  const err = new AppError('Geminiの1日あたりの利用回数の上限に達しました。上限は、日本時間の17時ごろ（3月〜11月の夏時間の間は16時ごろ）に戻ります。録音データは保存済みなので、その後に「① を再試行」を押してください。たびたび起きる場合は、Geminiの利用段階（Tier）を上げると上限が広がります（手順書7章）。' + (msg ? `（${msg}）` : ''));
+  const err = new AppError('Geminiの1日あたりの利用回数の上限に達しました。上限は、日本時間の17時ごろ（米国の夏時間〔3月中旬〜11月初め〕の間は16時ごろ）に戻ります。録音データは保存済みです。上限が戻った後は、アプリを開いていれば自動で再開します（すぐに試すときは「再開する」を押してください）。たびたび起きる場合は、Geminiの利用段階（Tier）を上げると上限が広がります（手順書7章）。' + (msg ? `（${msg}）` : ''));
   err.status = 429;
   err.code = 'daily_limit';
+  err.halt = true; // 待っても戻らないので、ほかの会議の処理も止める
+  err.apiMessage = msg;
   return err;
+}
+
+// 月の上限に達した。文面は2種類ある：
+// ・プロジェクトの「月の利用上限」（AI Studioの「Spend」で自分で決めるもの）
+//  「Your project has exceeded its monthly spending cap. Please go to AI Studio at https://aistudio.google.com/spend …」
+// ・請求先アカウント全体の上限（利用段階ごとにGoogleが決めるもの。Tier 1は月250ドル）
+//  「Your billing account has exceeded its monthly spending cap. Please go to AI Studio at https://ai.studio/billing … #tier-spend-caps」
+export const SPEND_CAP_RE = /spend(?:ing)?[\s_-]*cap|spend-caps/i;
+export const ACCOUNT_CAP_RE = /billing[\s_-]*account[^.]*spend|tier[\s_-]*spend[\s_-]*caps?/i;
+export const SPEND_URL = 'https://aistudio.google.com/spend';
+export const BILLING_URL = 'https://aistudio.google.com/billing';
+
+export function spendCapError(msg) {
+  const account = ACCOUNT_CAP_RE.test(msg || '');
+  const err = new AppError(account
+    ? `Geminiの請求先アカウント全体の「月の上限」（利用段階ごとにGoogleが決めている上限。Tier 1は月250ドル）に達したため、Geminiが止まっています。AI Studioで自分で決める「月の利用上限」とは別のもので、同じ請求先アカウントにつないだすべてのプロジェクトの利用額の合計で数えます。翌月1日（米国太平洋時間）に戻り、アプリを開いていれば自動で再開します。急ぐ場合は、AI Studioの「Billing」の画面（${BILLING_URL}）で利用段階を確かめ、上限の引き上げを申請してください。録音データは保存済みです。`
+    : `Google AI Studioで設定した「月の利用上限」（Monthly spend cap）に達したため、Geminiが止まっています。前払いの残高やGoogle AI Proのクレジットとは別の設定で、残高があっても、今月の利用額が上限に達すると止まります。AI Studioの「Spend」の画面（${SPEND_URL}）で今月の利用額と上限を確かめ、「Edit spend cap」で上限を引き上げてから、「再開する」を押してください。録音データは保存済みです。`);
+  err.status = 429;
+  err.code = account ? 'tier_cap' : 'spend_cap';
+  err.halt = true;
+  err.apiMessage = msg;
+  return err;
+}
+
+/**
+ * 止まった理由の上限が、もう戻っているはずか（自動で再開してよいか）。
+ * 1日の上限：太平洋時間の日付が変わった後。月の利用上限・請求先アカウントの月の上限：太平洋時間の月が変わった後
+ * （日本時間の1日の17時ごろ。協定世界時で区切られる場合も、それより後なので間に合う）。前払い残高は、自動では再開しない
+ */
+export function haltExpired(h, now = Date.now()) {
+  if (!h || !h.at) return false;
+  const a = pacificDay(h.at), b = pacificDay(now);
+  if (h.code === 'daily_limit') return a && b ? a !== b : now - h.at > 24 * 3600 * 1000;
+  if (h.code === 'spend_cap' || h.code === 'tier_cap') {
+    if (a && b) return a.slice(0, 7) !== b.slice(0, 7);
+    const x = new Date(h.at), y = new Date(now - 24 * 3600 * 1000);
+    return y.getUTCFullYear() * 12 + y.getUTCMonth() > x.getUTCFullYear() * 12 + x.getUTCMonth();
+  }
+  return false;
 }
 
 function tooBigError(est, limit) {
@@ -191,6 +233,8 @@ async function generate(model, body, { kind, sessionId, audioSec = 0, signal, es
       const msg = (j.error && j.error.message) || '';
       // 前払い残高が0ドルのとき、402ではなく 429「Your prepayment credits are depleted」で返る例がある
       if (/prepay/i.test(msg)) throw prepayError();
+      // 月の利用上限（Spend cap）：待っても戻らないので、再送しない
+      if (SPEND_CAP_RE.test(msg)) throw spendCapError(msg);
       const q = quotaInfo(j, msg);
       if (q.perDay) throw dailyLimitError(msg);
       if (q.perMinute && q.tokens && q.limit) {
@@ -205,7 +249,7 @@ async function generate(model, body, { kind, sessionId, audioSec = 0, signal, es
         w.blockedUntil = Math.max(w.blockedUntil, Date.now() + sec * 1000 + 500 + Math.random() * 1500);
         continue;
       }
-      lastErr = new AppError(`Geminiの利用上限に達しました。しばらく待ってから再試行してください。続く場合は、Google AI Studioの「Billing」で前払いの残高も確認してください。（${msg}）`);
+      lastErr = new AppError(`Geminiの利用上限に達しました。しばらく待ってから再試行してください。続く場合は、Google AI Studioの「Spend」（月の利用上限）と「Billing」（前払いの残高）を確認してください。（${msg}）`);
       lastErr.status = 429;
       lastErr.code = 'rate';
       if (attempt >= 1) break;
@@ -224,6 +268,7 @@ async function generate(model, body, { kind, sessionId, audioSec = 0, signal, es
     if (r.status === 402) throw prepayError();
     if (!r.ok) {
       const msg = (j.error && j.error.message) || String(r.status);
+      if (SPEND_CAP_RE.test(msg)) throw spendCapError(msg);
       let user = `Geminiの処理に失敗しました（${msg}）`;
       if (/API key not valid|API_KEY_INVALID/i.test(msg)) user = 'GeminiのAPIキーが正しくありません。キーを最初から最後まで貼り付けたか確認してください。';
       else if (r.status === 401) user = `GeminiのAPIキーが受け付けられませんでした。AI Studioの「API Keys」で作ったキー（AQ.で始まるもの）を、最初から最後まで貼り付けてください。直らなければ、キーを作り直してください。（${msg}）`;
@@ -533,6 +578,7 @@ function prepayError() {
   const err = new AppError('Gemini APIの前払い残高が0ドルになったため、処理が止まっています。Google AI Studioの「Billing」で残高を追加してください（最低5ドル。前払い分は購入から12か月で失効します。Google AI Proのクレジットは、前払い残高が0ドルより多いときだけ使われます）。');
   err.status = 402;
   err.code = 'prepay';
+  err.halt = true;
   return err;
 }
 

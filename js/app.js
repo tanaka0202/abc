@@ -9,7 +9,7 @@ import * as vocab from './vocab.js';
 import * as memos from './memos.js';
 import * as pipe from './pipeline.js';
 import { LivePublisher, LiveWatcher, StandbyAgent, requestRemoteStop, requestRemote, requestRemoteStart, readAllMemos, rootPath, metaPath } from './sync.js';
-import { testApiKey } from './gemini.js';
+import { testApiKey, SPEND_URL, BILLING_URL, haltExpired } from './gemini.js';
 import { eventsAround, relayReady, relayCall, relayHealthy } from './gcal.js';
 import { newRelayKey, relayScript, RELAY_URL_RE, RELAY_KEY_RE } from './gasrelay.js';
 import * as tp from './textproc.js';
@@ -54,6 +54,7 @@ const S = {
   warnings: [],
   status: { ms: false, google: false },
   level: -100,
+  halt: null,           // Geminiが止まっている（月の利用上限・前払い残高0・1日の上限）{ code, message, apiMessage, at, items }
 };
 const watcher = new LiveWatcher({ onChange: onRemoteChange, onStandby: onRemoteStandby, onError: () => {} });
 
@@ -107,6 +108,8 @@ async function boot() {
   S.vocabProject = getSettings().lastProjectId || 'common';
   vocab.setVocabUploader(uploadVocab);
 
+  S.halt = await kvGet('ai_halt', null);
+  if (S.halt && haltExpired(S.halt)) setTimeout(() => resumeHalt({ auto: true }), 8000); // 月や日が変わって、上限が戻った
   S.recovered = await pipe.findInterrupted(null);
   const rt = await kvGet('remoteTarget');
   if (rt && Date.now() - (rt.savedAt || 0) < 24 * 3600 * 1000) S.remote = rt;
@@ -136,6 +139,8 @@ async function boot() {
   setInterval(pollRemoteMeta, 10000);
   setInterval(pollAwaiting, 20000);
   setInterval(scanWaiting, 30000);
+  // 開いたままの間に、上限が戻った（1日の上限は太平洋時間の0時、月の利用上限は月の初め）
+  setInterval(() => { if (S.halt && haltExpired(S.halt)) resumeHalt({ auto: true }); }, 5 * 60 * 1000);
   refreshUnsaved();
   setInterval(tickRemote, 1000);
   // サインインの自動更新：開いた直後と、開いている間は5分ごとに確かめる
@@ -349,7 +354,7 @@ function renderHeader() {
   const st = getSettings();
   const ss = setupStatus(st);
   box.appendChild(chip(!ss.onedrive ? 'OneDrive 未設定' : S.status.ms ? 'OneDrive ✓' : 'OneDrive 要サインイン', !ss.onedrive ? 'muted' : S.status.ms ? 'ok' : 'warn'));
-  box.appendChild(chip(ss.gemini ? 'Gemini ✓' : ss.geminiKeyOnly ? 'Gemini 課金確認待ち' : 'Gemini 未設定', ss.gemini ? 'ok' : 'warn'));
+  box.appendChild(S.halt && ss.gemini ? chip('Gemini 停止中', 'warn') : chip(ss.gemini ? 'Gemini ✓' : ss.geminiKeyOnly ? 'Gemini 課金確認待ち' : 'Gemini 未設定', ss.gemini ? 'ok' : 'warn'));
   if (ss.google) {
     // 自動登録（Apps Script）は期限切れがないので、設定の誤りで失敗したときだけ「要確認」を出す
     const relay = relayReady(st);
@@ -385,6 +390,7 @@ function viewMeeting() {
   const wrap = el('div', { class: 'grid-2 meeting', id: 'meeting-grid' });
   const left = el('div', { class: 'col' });
   const right = el('div', { class: 'col' });
+  left.appendChild(el('div', { id: 'halt-box' }));
   left.appendChild(el('div', { id: 'recover-box' }));
   left.appendChild(el('div', { id: 'remote-box' }));
   left.appendChild(el('div', { id: 'unsaved-box' }));
@@ -393,8 +399,109 @@ function viewMeeting() {
   right.appendChild(el('div', { id: 'memo-box' }));
   appendAll(wrap, left, right);
   wrap.classList.toggle('memo-focus', memoFocus());
-  queueMicrotask(() => { renderRecover(); renderRemote(); renderUnsaved(); renderRec(); renderProc(); renderMemoBox(); refreshUnsaved(); });
+  queueMicrotask(() => { renderHalt(); renderRecover(); renderRemote(); renderUnsaved(); renderRec(); renderProc(); renderMemoBox(); refreshUnsaved(); });
   return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Geminiが止まったとき（月の利用上限・前払い残高0・1日の上限）：待っても戻らないので、
+// ほかの会議の書き起こしも止め、理由と直し方を示す。直したら「再開する」で、止まった会議を続きから処理する。
+// ---------------------------------------------------------------------------
+const HALT_INFO = {
+  spend_cap: {
+    what: '今月の利用額が、Google AI Studioで設定した「月の利用上限」（Monthly spend cap）に達しました。',
+    how: '前払いの残高やGoogle AI Proのクレジットとは別の設定で、残高があっても、今月の利用額が上限に達すると止まります。下のボタンでAI Studioの「Spend」の画面を開き、今月の利用額と上限を確かめて、「Edit spend cap」で上限を引き上げてください（月ごとの上限です）。',
+    url: SPEND_URL, link: '月の利用上限の画面を開く', resume: '上限を引き上げたので再開する',
+  },
+  prepay: {
+    what: 'Gemini APIの前払い残高が0ドルになりました。',
+    how: '下のボタンでAI Studioの「Billing」の画面を開き、残高を追加してください（Google AI Proのクレジットは、前払い残高が0ドルより多いときだけ使われます）。',
+    url: BILLING_URL, link: '支払い（Billing）の画面を開く', resume: '残高を追加したので再開する',
+  },
+  tier_cap: {
+    what: 'Geminiの請求先アカウント全体の「月の上限」（利用段階ごとにGoogleが決めている上限。Tier 1は月250ドル）に達しました。',
+    how: 'AI Studioで自分で決める「月の利用上限」とは別のもので、同じ請求先アカウントにつないだすべてのプロジェクトの利用額の合計で数えます。翌月1日（米国太平洋時間。日本時間の1日の夕方）に戻り、アプリを開いていれば自動で再開します。急ぐ場合は、下のボタンでAI Studioの「Billing」の画面を開き、利用段階を確かめて、上限の引き上げを申請してください。',
+    url: BILLING_URL, link: '支払い（Billing）の画面を開く', resume: '再開する',
+  },
+  daily_limit: {
+    what: 'Geminiの1日あたりの利用回数の上限に達しました。',
+    how: '上限は、日本時間の17時ごろ（米国の夏時間〔3月中旬〜11月初め〕の間は16時ごろ）に戻ります。録音データは保存済みです。上限が戻った後は、アプリを開いていれば自動で再開します。すぐに試すときは「再開する」を押してください。',
+    url: null, link: '', resume: '再開する',
+  },
+};
+
+async function setHalt(e, item) {
+  const first = !S.halt;
+  if (!S.halt) S.halt = { code: e.code, message: errorMessage(e), apiMessage: e.apiMessage || '', at: Date.now(), items: [] };
+  else Object.assign(S.halt, { code: e.code, message: errorMessage(e), apiMessage: e.apiMessage || S.halt.apiMessage });
+  if (item && !S.halt.items.some((x) => x.id === item.id && x.step === item.step)) S.halt.items.push(item);
+  await kvSet('ai_halt', S.halt);
+  renderHeader();
+  renderHalt();
+  if (first) toast('Geminiが止まりました。理由と再開のしかたを、「会議」の画面の上に表示しています。', 'error', 10000);
+}
+
+/** 止まった会議を、続きから処理する（quiet：お知らせを出さない。auto：上限が戻ったので自動で再開する） */
+async function resumeHalt({ quiet = false, auto = false } = {}) {
+  const h = S.halt;
+  S.halt = null;
+  await kvSet('ai_halt', null);
+  renderHeader();
+  renderHalt();
+  if (!h) return;
+  if (auto) toast('Geminiの上限が戻ったので、止まっていた会議の処理を再開します。', 'ok', 6000);
+  else if (!quiet) toast('再開します。止まっていた会議を、続きから処理します。', 'ok', 6000);
+  const step2 = [];
+  for (const it of h.items || []) {
+    try {
+      let s = await getSession(it.id);
+      if ((!s || !s.folderPath || !(s.steps && s.steps.audio)) && it.folderPath) s = await pipe.loadRemoteSession(it.folderPath);
+      if (!s) continue;
+      if (it.step === 'step2') { if (s.steps && s.steps.transcript && !s.steps.minutes) step2.push(s); }
+      else if (!(s.steps && s.steps.transcript)) enqueue(s, s.steps && s.steps.audio ? 'transcribe' : 'all');
+    } catch { /* 次の会議へ */ }
+  }
+  if (S.view === 'meeting') { renderProc(); }
+  (async () => {
+    await processQueue();
+    for (const s of step2) { if (!S.halt) await autoMinutes(s); }
+    scanWaiting(true);
+  })();
+}
+
+function renderHalt() {
+  const box = $('#halt-box');
+  if (!box) return;
+  clear(box);
+  const h = S.halt;
+  if (!h) return;
+  const info = HALT_INFO[h.code] || HALT_INFO.spend_cap;
+  const est = el('p', { class: 'muted small', id: 'halt-usage' });
+  const n = (h.items || []).length;
+  box.appendChild(el('section', { class: 'card notice halt', id: 'halt-card' },
+    el('h2', {}, 'Geminiが止まっています'),
+    el('p', {}, info.what),
+    el('p', { class: 'small' }, info.how),
+    est,
+    el('p', { class: 'muted small' }, `${n ? `止まっている会議：${n}件。` : ''}録音は保存済みです。「再開する」を押すと、止まった会議を続きから処理します（ほかの端末が保存した会議も、続けて書き起こします）。`),
+    el('div', { class: 'row' },
+      info.url ? el('a', { class: 'btn', id: 'halt-link', href: info.url, target: '_blank', rel: 'noopener' }, info.link) : null,
+      el('button', { class: 'btn primary', type: 'button', id: 'btn-halt-resume', onclick: () => resumeHalt() }, info.resume)),
+    h.code === 'spend_cap' ? el('details', { class: 'sub', id: 'halt-check' }, el('summary', {}, '上限まで使っていないはずなのに止まる場合'),
+      el('ol', { class: 'small' },
+        el('li', {}, 'AI Studioの「Spend」の画面の左上で、このアプリのAPIキーを作ったプロジェクトを選んでいるか確かめてください（APIキーの画面の「プロジェクト」の欄で分かります）。月の利用上限は、プロジェクトごとの設定です。'),
+        el('li', {}, '「今月の利用額」には、Google AI Proのクレジットで支払われた分も含まれるとみられます（Googleの説明には書かれていませんが、そう考えると合う報告があります）。クレジットや前払いの残高が残っていても、上限に届くと止まります。'),
+        el('li', {}, '上限を変えてから反映されるまで、10分ほどかかることがあります。少し待ってから「再開する」を押してください。'),
+        el('li', {}, '利用額が上限よりはっきり少ないのに止まり続ける場合は、Google側の不具合の報告もあります。上限をいったん引き上げて設定し直すか、AI Studioの「Send feedback」から知らせてください。'))) : null,
+    h.apiMessage ? el('details', { class: 'sub' }, el('summary', {}, 'Geminiからのメッセージ（英語）'), el('p', { class: 'small' }, h.apiMessage)) : null));
+  if (h.code === 'spend_cap' || h.code === 'tier_cap' || h.code === 'prepay') {
+    (async () => {
+      try {
+        const m = tp.monthlySummary(await getUsage());
+        est.textContent = `このアプリの記録（この端末）では、今月の推定利用額は約${m.cost.toFixed(2)}ドルです（音声${Math.round(m.audioSec / 60)}分・${m.calls}回。公開単価からの目安です。正確な金額は、AI Studioの「Spend」の画面で確かめられます）。`;
+      } catch { /* 表示しない */ }
+    })();
+  }
 }
 
 function renderRecover() {
@@ -955,6 +1062,12 @@ async function processQueue() {
       const i = S.queue.findIndex((q) => q.phase !== 'transcribe' || !S.rec);
       if (i < 0) break;
       const item = S.queue.splice(i, 1)[0];
+      if (S.halt && item.phase !== 'save' && !item.force) {
+        // Geminiが止まっている間は、保存だけ行い、書き起こしは「再開する」の後に行う
+        if (item.phase === 'all') await runQueueItem({ ...item, phase: 'save', halted: true });
+        else if (!S.halt.items.some((x) => x.id === item.id)) { S.halt.items.push({ id: item.id, folderPath: item.session.folderPath, step: 'step1' }); await kvSet('ai_halt', S.halt); renderHalt(); }
+        continue;
+      }
       await runQueueItem(item);
     }
   } finally {
@@ -990,15 +1103,19 @@ async function runQueueItem(item) {
       const fell = s.audioInfo && s.audioInfo.note; // 圧縮できず、WAVで保存した
       if (s.status === 'saved') {
         if (reserve) toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。書き起こしは、録音の終了後に行います。`, 'ok', 6000);
+        else if (item.halted) toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。Geminiが止まっているため、書き起こしは「再開する」の後に行います。`, 'warn', 8000);
         else { S.awaiting.set(s.id, s); toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。書き起こしは、PCでこのアプリを開くと自動で始まります。`, fell ? 'warn' : 'ok', 8000); }
       } else {
-        chain = !!(st.minutes && st.minutes.auto) && !(s.steps && s.steps.minutes);
-        toast(chain ? `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。続けて議事録を作ります。` : `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。「② 議事録作成」を押せます。`, 'ok', 7000);
+        chain = autoAllOn() && !(s.steps && s.steps.minutes);
+        toast(chain ? `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。続けて議事録を作り${relayReady() ? '、カレンダーに登録し' : ''}ます。` : `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。「② 議事録作成」を押せます。`, 'ok', 7000);
+        if (S.halt && item.force) resumeHalt({ quiet: true }); // 自分で再試行して通った＝上限が戻った。ほかの止まっていた会議も続ける
+        checkSpendWarning();
       }
       if (S.remote && S.remote.sessionId === s.id) { S.remoteMeta = pipe.sessionMeta(s); }
     } catch (e) {
       S.queue = S.queue.filter((q) => q.id !== s.id);
-      toast(`「${s.title}」の処理で問題が起きました：${errorMessage(e)}`, 'error', 9000);
+      if (e && e.halt) await setHalt(e, { id: s.id, folderPath: s.folderPath, step: 'step1' });
+      else toast(`「${s.title}」の処理で問題が起きました：${errorMessage(e)}`, 'error', 9000);
     } finally {
       S.proc = null;
       await refreshUnsaved();
@@ -1006,6 +1123,52 @@ async function runQueueItem(item) {
     }
   });
   if (chain) await autoMinutes(s);
+}
+
+/** 要素に id を付けて返す（設定の欄へ移動するための目印） */
+function withId(id, node) { node.id = id; return node; }
+
+/** カレンダーの自動登録（Apps Script）がまだのときの案内。押すと、設定の「Googleカレンダー」を開く */
+function calSetupHint() {
+  const st = getSettings();
+  if (relayReady(st) || !st.google.autoCalendar) return null;
+  return el('div', { class: 'cal-hint' },
+    el('p', { class: 'muted small' }, 'カレンダーへの登録を自動にするには、最初に1回だけ設定が必要です（PCで5分ほど）。設定すると、録音を保存した時点で登録され、議事録を作った後は要約で更新されます。'),
+    el('button', { class: 'btn small', type: 'button', id: 'btn-cal-setup', onclick: openCalendarSetup }, 'カレンダーの自動登録を設定する'));
+}
+
+function openCalendarSetup() {
+  go('settings');
+  requestAnimationFrame(() => { const g = $('#sec-gcal'); if (g) g.scrollIntoView({ block: 'start' }); });
+}
+
+/** ②の後のお知らせに添える、カレンダーの状態 */
+function calendarNote(s) {
+  const st = getSettings();
+  if (!st.google.autoCalendar) return '';
+  if (s.steps && s.steps.calendar && !s.calendarPending) return '。カレンダーにも登録しました';
+  if (!relayReady(st)) return '。カレンダーは、自動登録の設定（最初に1回だけ）をすると、自動で登録されます';
+  return s.calendarPending ? '。カレンダーへの登録は、つながったときに自動で行います' : '';
+}
+
+/**
+ * 今月の推定利用額（この端末の記録）が、設定の「月の利用上限」の8割を超えたら、止まる前に1回だけ知らせる。
+ * 他のお知らせと重ならないよう、少し後に出す
+ */
+async function checkSpendWarning() {
+  try {
+    const cap = Number(getSettings().budget.monthlyUsd) || 0;
+    const m = tp.monthlySummary(await getUsage());
+    const month = tp.billingMonth(Date.now());
+    if (!tp.capWarning(m.cost, cap, await kvGet('cap_warned', ''), month)) return;
+    await kvSet('cap_warned', month);
+    setTimeout(() => toast(`今月のGeminiの推定利用額（この端末の記録）が約${m.cost.toFixed(2)}ドルになり、設定の「月の利用上限」（${cap}ドル）の8割を超えました。上限に達するとGeminiが止まります。会議が続く場合は、AI Studioの「Spend」の画面で上限を引き上げ、このアプリの設定（「Gemini」の欄）の額も合わせてください。`, 'warn', 15000), 2500);
+  } catch { /* 目安なので、計算できなくても処理は続ける */ }
+}
+
+/** 設定「議事録とカレンダーまで自動で行う」（v2.9から初期値はオン） */
+function autoAllOn(st = getSettings()) {
+  return !(st.minutes && st.minutes.autoAll === false);
 }
 
 /** 設定「議事録まで自動で作る」：書き起こしに続けて②を実行する（サインイン画面は出さない。カレンダーは、つながっていれば登録する） */
@@ -1018,9 +1181,11 @@ async function autoMinutes(s) {
       await pipe.runStep2(s, { onProgress: (p) => { if (p && S.proc) { S.proc.progress = p; renderProc(); } } });
       if (S.session && S.session.id === s.id) S.session = s;
       if (S.remote && S.remote.sessionId === s.id) { S.remoteMeta = pipe.sessionMeta(s); }
-      toast(`「${s.title}」の議事録を作成し、OneDriveに保存しました`, 'ok', 7000);
+      toast(`「${s.title}」の議事録を作成し、OneDriveに保存しました${calendarNote(s)}`, 'ok', 8000);
+      checkSpendWarning();
     } catch (e) {
-      toast(`「${s.title}」の議事録の作成で問題が起きました：${errorMessage(e)}（「② 議事録作成」で、もう一度実行できます）`, 'error', 9000);
+      if (e && e.halt) await setHalt(e, { id: s.id, folderPath: s.folderPath, step: 'step2' });
+      else toast(`「${s.title}」の議事録の作成で問題が起きました：${errorMessage(e)}（「② 議事録作成」で、もう一度実行できます）`, 'error', 9000);
     } finally {
       S.proc = null;
       await refreshUnsaved();
@@ -1042,6 +1207,8 @@ function audioSizeNote(s) {
 async function runStep1UI(s, opts = {}) {
   if (S.queue.some((q) => q.id === s.id) || (S.proc && S.proc.sessionId === s.id)) { toast('この会議は、処理の順番を待っています', 'info'); return; }
   enqueueFor(s, opts);
+  // 自分で押したときは、Geminiが止まっていても試す（上限を直した後かもしれないため。通れば、止まっていた会議も続ける）
+  for (const q of S.queue) if (q.id === s.id) q.force = true;
   await refreshUnsaved();
   render();
   await processQueue();
@@ -1065,7 +1232,7 @@ async function transcribeRemote(folderPath, { auto = false } = {}) {
  * 30秒ごと（と、保存の通知を受けたとき）に調べる。処理中・録音中は調べない。
  */
 async function scanWaiting(force = false) {
-  if (!transcribesHere() || !S.status.ms || !setupStatus().gemini || S.scanning) return;
+  if (!transcribesHere() || !S.status.ms || !setupStatus().gemini || S.scanning || S.halt) return;
   if (S.rec || S.proc || S.queue.length || (document.visibilityState !== 'visible' && !force)) return;
   S.scanning = true;
   try {
@@ -1089,7 +1256,7 @@ async function pollAwaiting() {
       const meta = await od.readJson(metaPath(s.folderPath, 'session.json'));
       if (!meta) continue;
       const rank = pipe.statusRank(meta);
-      const autoMin = !!(getSettings().minutes && getSettings().minutes.auto);
+      const autoMin = autoAllOn();
       // 議事録まで自動で作る設定のときは、議事録ができるまで待つ（作成に失敗していたら、書き起こしの時点で知らせる）
       if (rank >= 4 || (rank === 3 && (!autoMin || meta.error || Date.now() - (meta.updatedAt || 0) > 10 * 60 * 1000))) {
         S.awaiting.delete(id);
@@ -1394,13 +1561,16 @@ async function runStep2UI(target) {
       if (S.session && S.session.id === s.id) S.session = s;
       if (S.remote && S.remote.sessionId === s.id) { S.remoteMeta = pipe.sessionMeta(s); }
       const learned = s.learnedTerms ? `（資料から${s.learnedTerms}語を単語帳に追加）` : '';
-      toast(`議事録を作成し、OneDriveに保存しました${learned}`, 'ok', 7000);
+      toast(`議事録を作成し、OneDriveに保存しました${learned}${calendarNote(s)}`, 'ok', 8000);
+      checkSpendWarning();
       S.proc = null;
+      if (S.halt) resumeHalt({ quiet: true }); // ②が通った＝上限が戻った。止まっていた会議も続ける
       openDetail(s, 'minutes');
       processQueue();
       return;
     } catch (e) {
-      toast(`②で問題が起きました：${errorMessage(e)}`, 'error', 9000);
+      if (e && e.halt) await setHalt(e, { id: target.id, folderPath: target.folderPath, step: 'step2' });
+      else toast(`②で問題が起きました：${errorMessage(e)}`, 'error', 9000);
     } finally {
       S.proc = null;
       if (S.view !== 'detail') render(); else renderDetailBody();
@@ -1442,7 +1612,8 @@ function renderProc() {
   const card = el('section', { class: 'card' }, el('h2', {}, `直前の会議：${s.title}`),
     el('p', {}, `${fmtDateTime(s.startedAt)}　${fmtTime(s.durationSec)}　${statusLabel(s)}`),
     s.error ? el('p', { class: 'warn small' }, s.error) : null,
-    s.calendarPending ? el('p', { class: 'muted small' }, relayReady() ? 'カレンダーへの登録は、通信が戻ったときに自動で行います。' : 'カレンダーは、②の実行時か「カレンダー登録」で登録します。') : null);
+    s.calendarPending && relayReady() ? el('p', { class: 'muted small' }, 'カレンダーへの登録は、通信が戻ったときに自動で行います。') : null,
+    !relayReady() && !(s.steps && s.steps.calendar && !s.calendarPending) ? calSetupHint() : null);
   const row = el('div', { class: 'row' });
   if (s.status === 'saved') {
     card.appendChild(el('p', { class: 'muted small' }, '録音はOneDriveに保存済みです。書き起こしは、PCでこのアプリを開くと自動で始まります。できあがると、ここでお知らせします。'));
@@ -1728,7 +1899,7 @@ function viewDetail() {
     !(s.steps && s.steps.transcript) ? el('button', { class: 'btn primary', type: 'button', disabled: !!(S.proc && S.proc.sessionId === s.id), onclick: () => runStep1UI(s) }, s.steps && s.steps.audio ? '① 書き起こす（この端末で）' : `① ${saveLabel()}`) : null,
     s.steps && s.steps.transcript ? el('button', { class: 'btn primary', type: 'button', disabled: !!S.proc, onclick: () => runStep2UI(s) }, s.minutes ? '② 議事録を作り直す' : '② 議事録作成') : null,
     s.transcript ? el('button', { class: 'btn', type: 'button', onclick: () => renameSpeakersUI(s) }, '話者名を変更') : null,
-    el('button', { class: 'btn', type: 'button', onclick: () => calendarUI(s) }, '📅 カレンダー登録'),
+    el('button', { class: 'btn', type: 'button', id: 'btn-calendar', onclick: () => calendarUI(s) }, s.steps && s.steps.calendar && !s.calendarPending ? '📅 カレンダーに登録済み（登録し直す）' : '📅 カレンダー登録'),
     s.folderWebUrl ? el('a', { class: 'btn ghost', href: s.folderWebUrl, target: '_blank', rel: 'noopener noreferrer' }, 'OneDriveで開く') : null,
     // まだOneDriveに保存していない録音（この端末の中だけにある）は、ここから破棄できる
     !(s.steps && s.steps.audio) && s.where !== 'remote' && s.status !== 'recording' && s.status !== 'processing'
@@ -1745,9 +1916,9 @@ function viewDetail() {
         el('button', { class: 'btn small ghost', type: 'button', onclick: () => jumpStar(1) }, '次の★へ'),
         el('button', { class: 'btn small ghost', type: 'button', onclick: () => jumpStar(-1) }, '前の★へ')),
       actions,
-      st.google.clientId || relayReady(st)
+      relayReady(st)
         ? (s.calendarPending ? el('p', { class: 'muted small', id: 'cal-pending' }, `カレンダーへの登録は保留中です${s.calendarError ? `（${s.calendarError}）` : ''}。つながったときに自動で登録します。`) : null)
-        : (s.calendarUrl ? el('p', { class: 'muted small' }, 'カレンダーの自動登録が未設定のため、「カレンダー登録」で登録画面を開きます。') : null)),
+        : (s.steps && s.steps.calendar && !s.calendarPending ? null : calSetupHint())),
     el('div', { class: 'tabs' }, [['transcript', '書き起こし'], ['memos', 'メモ'], ['minutes', '議事録'], ['materials', '資料']].map(([id, label]) =>
       el('button', { type: 'button', class: `tab ${S.detailTab === id ? 'active' : ''}`, onclick: () => { S.detailTab = id; render(); } }, label))),
     el('div', { id: 'detail-body' }));
@@ -2179,7 +2350,7 @@ function viewVocab() {
     const budget = Number(getSettings().budget.monthlyUsd) || 10;
     const ratio = Math.min(1, m.cost / budget);
     appendAll(usageBox, 
-      el('p', {}, `今月のAI利用：${m.calls}回、音声${Math.round(m.audioSec / 60)}分、推定費用 約${m.cost.toFixed(2)}ドル（予算${budget}ドルの${Math.round(ratio * 100)}%）`),
+      el('p', {}, `今月のAI利用：${m.calls}回、音声${Math.round(m.audioSec / 60)}分、推定費用 約${m.cost.toFixed(2)}ドル（月の利用上限${budget}ドルの${Math.round(ratio * 100)}%）`),
       progressBar(ratio),
       el('p', { class: 'muted small' }, '推定費用は公開単価からの概算です。正確な金額はGoogle Cloudの請求画面で確認してください。'));
     const log = await getKaizen();
@@ -2233,16 +2404,29 @@ function viewSettings() {
   const mModel = inp(st.gemini.minutesModel);
   const tier = el('select', { class: 'input', id: 'set-gemini-tier' },
     [['1', 'Tier 1（課金を設定した直後の段階）'], ['2', 'Tier 2 以上']].map(([v, label]) => el('option', { value: v, selected: String(st.gemini.tier || '1') === v }, label)));
+  const usageLine = el('p', { class: 'small', id: 'gemini-usage' }, '今月の利用額を計算しています…');
+  const capInput = inp(st.budget.monthlyUsd, { type: 'number', min: '1', step: '1', id: 'set-spend-cap' });
+  (async () => {
+    try {
+      const m = tp.monthlySummary(await getUsage());
+      const cap = Number(st.budget.monthlyUsd) || 0;
+      usageLine.textContent = `今月のAI利用（この端末の記録）：推定 約${m.cost.toFixed(2)}ドル（音声${Math.round(m.audioSec / 60)}分・${m.calls}回。公開単価からの目安）${cap ? `。下の「月の利用上限」${cap}ドルの${Math.round((m.cost / cap) * 100)}%` : ''}`;
+    } catch { usageLine.textContent = ''; }
+  })();
   wrap.appendChild(section('Gemini（書き起こし・議事録）',
     f('APIキー', key, 'この端末にだけ保存されます。AI Studioで作ったキーは、最初からGemini APIだけに制限されています。月の上限（Spend）を設定し、自動チャージはオフにしてください（手順書3章）。'),
     el('label', { class: 'check strong' }, paid, 'このキーは、課金（Cloud Billing）を有効にしたプロジェクトのものです'),
     el('p', { class: 'muted small' }, '無料枠では、送った内容がGoogleの製品改善に使われ、人が読むこともあります。課金を有効にしたプロジェクトでは学習に使われません。確認するまで、このアプリはGeminiに何も送りません。'),
     el('p', { class: 'muted small' }, '確認のしかた：Google AI Studio の「Billing」画面で、このキーのプロジェクトが有料（Paid）になっていて、前払い残高が0ドルより多いこと。前払い残高は購入から12か月で失効し、0ドルになるとGoogle AI Proのクレジットも使えなくなります（手順書3章）。'),
-    f('Geminiの利用段階（Tier）', tier, 'Geminiには、段階ごとに「1分あたりに送れる量」の上限があります。Tier 1では、書き起こしは1分あたり音声4分ぶんほどしか送れないため、1時間の会議の書き起こしに15分ほどかかります（上限に合わせて、自動で待ちながら進めます）。Tier 2では、その10倍ほど速くなります。今の段階は、Google AI Studioの「Billing」（課金）画面で確認できます。段階が分からなければ、Tier 1のままにしてください。'),
+    el('div', { class: 'usage-box' },
+      usageLine,
+      el('p', { class: 'muted small' }, 'AI Studioで設定した「月の利用上限」（Spend cap）に今月の利用額が達すると、前払いの残高やGoogle AI Proのクレジットが残っていても、Geminiは止まります（このアプリは、止まった理由と再開のボタンを「会議」の画面に出します）。目安は、会議1時間あたり0.3〜0.6ドルほどです。会議が多い月は、上限に余裕を持たせてください。正確な利用額と上限は、', el('a', { href: SPEND_URL, target: '_blank', rel: 'noopener' }, 'AI Studioの「Spend」の画面'), 'で確かめられます（月は米国太平洋時間で区切られます）。'),
+      f('月の利用上限（ドル）', capInput, 'AI Studioの「Spend」で設定した額と同じにしてください。このアプリの推定利用額がその8割を超えたら、止まる前にお知らせします（この端末の記録からの目安です）。')),
+    f('Geminiの利用段階（Tier）', tier, 'Geminiには、段階ごとに「1分あたりに送れる量」の上限があります。Tier 1では、書き起こしは1分あたり音声5分ぶんほどしか送れないため、1時間の会議の書き起こしに10〜13分ほどかかります（上限に合わせて、自動で待ちながら進めます。長い無音は送りません）。Tier 2では、その10倍ほど速くなります。今の段階は、Google AI Studioの「Billing」（課金）画面で確認できます。段階が分からなければ、Tier 1のままにしてください。'),
     el('details', {}, el('summary', {}, 'モデルの設定（通常は変更不要）'),
       f('書き起こし（話者分離）', tModel), f('用語補正・単語の抽出', xModel), f('議事録', mModel)),
     el('div', { class: 'row' },
-      el('button', { class: 'btn primary', type: 'button', onclick: async () => { await saveSettings({ gemini: { apiKey: key.value.trim(), paidConfirmed: paid.checked, tier: tier.value, transcribeModel: tModel.value.trim(), textModel: xModel.value.trim(), minutesModel: mModel.value.trim() } }); await pushShared().catch(() => {}); toast('保存しました', 'ok'); renderHeader(); } }, '保存'),
+      el('button', { class: 'btn primary', type: 'button', onclick: async () => { await saveSettings({ gemini: { apiKey: key.value.trim(), paidConfirmed: paid.checked, tier: tier.value, transcribeModel: tModel.value.trim(), textModel: xModel.value.trim(), minutesModel: mModel.value.trim() }, budget: { monthlyUsd: Math.max(1, Number(capInput.value) || 10) } }); await kvSet('cap_warned', '').catch(() => {}); await pushShared().catch(() => {}); toast('保存しました', 'ok'); renderHeader(); } }, '保存'),
       el('button', { class: 'btn', type: 'button', onclick: async () => { try { const models = await testApiKey(key.value.trim()); const need = [tModel.value.trim(), xModel.value.trim(), mModel.value.trim()]; const missing = need.filter((m) => !models.includes(m)); toast(missing.length ? `キーは有効ですが、次のモデルが一覧にありません：${missing.join('、')}` : 'キーは有効です。必要なモデルも利用できます。', missing.length ? 'warn' : 'ok', 8000); } catch (e) { toast(errorMessage(e), 'error'); } } }, 'キーを確認'))));
 
   // Googleカレンダー
@@ -2282,7 +2466,7 @@ function viewSettings() {
   const gClient = inp(st.google.clientId, { placeholder: '….apps.googleusercontent.com' });
   const gAcc = inp(st.google.account, { placeholder: '例：自分のGmailアドレス', type: 'email' });
   const link = (href, text) => el('a', { href, target: '_blank', rel: 'noopener' }, text);
-  wrap.appendChild(section('Googleカレンダー',
+  wrap.appendChild(withId('sec-gcal', section('Googleカレンダー',
     el('p', { class: `status-line ${relayOn ? (relayHealthy() ? 'ok' : 'warn') : ''}`, id: 'relay-state' }, relayOn ? (relayHealthy() ? '自動登録：設定済み（サインイン不要）' : '自動登録：設定済み・直近の登録に失敗（「保存してつながるか確認」で原因を表示します）') : '自動登録：未設定'),
     el('p', { class: 'small' }, '録音した会議を、Googleカレンダーに自動で登録します。最初に一度だけ、下の手順で「自動登録」を設定してください（5分ほど）。設定すると、サインインが切れることはなく、スマホで保存したときにも、その場で登録されます。ほかの端末には、OneDriveにサインインすると自動で引き継がれます。'),
     el('ol', { class: 'howto' },
@@ -2308,7 +2492,7 @@ function viewSettings() {
       f('登録するアカウント', gAcc),
       el('div', { class: 'row' },
         el('button', { class: 'btn', type: 'button', onclick: async () => { await saveSettings({ google: { clientId: gClient.value.trim(), account: gAcc.value.trim(), autoCalendar: gAuto.checked }, privacy: { calendarSummary: gSum.checked } }); await pushShared(); if (gClient.value.trim()) { try { await googleLogin(gClient.value.trim(), gAcc.value.trim()); S.status.google = true; toast('Googleカレンダーを連携しました', 'ok'); } catch (e) { toast(errorMessage(e), 'error'); } } render(); } }, '保存して連携'),
-        st.google.clientId ? el('button', { class: 'btn ghost', type: 'button', onclick: async () => { await googleLogout(); S.status.google = relayReady(); render(); } }, '連携を解除') : null))));
+        st.google.clientId ? el('button', { class: 'btn ghost', type: 'button', onclick: async () => { await googleLogout(); S.status.google = relayReady(); render(); } }, '連携を解除') : null)))));
 
   // サインインの自動更新
   const renew = el('input', { type: 'checkbox', id: 'set-auto-renew', checked: st.connection.autoRenew !== false });
@@ -2335,7 +2519,7 @@ function viewSettings() {
   const phrases = el('textarea', { class: 'input', rows: 4 }, (st.memo.phrases || []).join('\n'));
   const devName = inp(st.deviceName);
   const poll = inp(st.sync.pollSec, { type: 'number', min: '3', max: '60' });
-  const autoMin = el('input', { type: 'checkbox', id: 'set-auto-minutes', checked: !!(st.minutes && st.minutes.auto) });
+  const autoMin = el('input', { type: 'checkbox', id: 'set-auto-minutes', checked: autoAllOn(st) });
   const skipSil = el('input', { type: 'checkbox', id: 'set-skip-silence', checked: st.transcript.skipSilence !== false });
   const audioFmt = el('select', { class: 'input', id: 'set-audio-format' },
     [['m4a', 'M4A（圧縮して小さくする。スマホやPCの標準のプレーヤーで再生できます）'], ['wav', 'WAV（圧縮しない。大きさは約5倍）']].map(([v, label]) => el('option', { value: v, selected: (st.recording.audioFormat || 'm4a') === v }, label)));
@@ -2355,7 +2539,7 @@ function viewSettings() {
     f('定型句（1行に1つ）', phrases),
     f('OneDriveに保存する録音データの形式', audioFmt, 'M4Aは、1時間の録音で約20MB（WAVは約115MB）です。保存にかかる時間と通信量が減ります。端末によっては約40MBになります（16kHzのまま圧縮できない端末）。圧縮に対応していない端末や、圧縮後の確認に失敗したときは、自動でWAVで保存します。書き起こしは、圧縮する前の音声で行います（ほかの端末が書き起こす場合は、圧縮した音声を使います）。'),
     f('書き起こしを行う端末', trSel, 'スマホは保存だけにすると、画面をつけておく時間が短くなります。書き起こしは、PCでこのアプリを開いている間に自動で行われます。'),
-    el('label', { class: 'check' }, autoMin, '書き起こしが終わったら、続けて議事録（②）まで自動で作る（外すと、メモを書き足してから②を押します。自動で作った後も「② 議事録を作り直す」でメモを反映できます）'),
+    el('label', { class: 'check' }, autoMin, '書き起こしが終わったら、続けて議事録（②）の作成とカレンダーの登録まで自動で行う（おすすめ。外すと、②は自分で押します。自動で作った後にメモを書き足したときは「② 議事録を作り直す」で反映できます）'),
     f('2台の同期の間隔（秒）', poll),
     el('button', {
       class: 'btn primary', type: 'button',
@@ -2366,21 +2550,19 @@ function viewSettings() {
           transcript: { fillerLevel: filler.value, skipSilence: skipSil.checked },
           memo: { phrases: phrases.value.split('\n').map((x) => x.trim()).filter(Boolean) },
           sync: { pollSec: Math.max(3, Number(poll.value) || 5), transcribe: trSel.value },
-          minutes: { auto: autoMin.checked },
+          minutes: { autoAll: autoMin.checked },
         });
         await pushShared();
         toast('保存しました', 'ok');
       },
     }, '保存')));
 
-  // 機密保護・予算
+  // 機密保護・設定の書き出し（月の利用上限は、v2.9から「Gemini」の欄に移した）
   const ret = inp(st.privacy.localRetentionDays, { type: 'number', min: '0', max: '90' });
-  const budget = inp(st.budget.monthlyUsd, { type: 'number', min: '1', step: '1' });
-  wrap.appendChild(section('機密保護・予算',
+  wrap.appendChild(section('機密保護・設定の書き出し',
     f('端末内の録音データを残す日数', ret, 'OneDriveへの保存を確認した録音データは、この日数を過ぎると端末から削除します（0で自動削除しない）。'),
-    f('月の予算（ドル）', budget, 'Google AI Proのクレジットは月10ドルです。単語帳タブで消費の目安を表示します。'),
     el('div', { class: 'row' },
-      el('button', { class: 'btn primary', type: 'button', onclick: async () => { await saveSettings({ privacy: { localRetentionDays: Math.max(0, Number(ret.value) || 0) }, budget: { monthlyUsd: Math.max(1, Number(budget.value) || 10) } }); await pushShared(); toast('保存しました', 'ok'); } }, '保存'),
+      el('button', { class: 'btn primary', type: 'button', onclick: async () => { await saveSettings({ privacy: { localRetentionDays: Math.max(0, Number(ret.value) || 0) } }); await pushShared(); toast('保存しました', 'ok'); } }, '保存'),
       el('button', { class: 'btn', type: 'button', onclick: exportSettings }, '設定を書き出す'),
       el('label', { class: 'btn' }, '設定を読み込む', el('input', { type: 'file', accept: 'application/json', class: 'hidden', onchange: importSettings })),
       el('button', { class: 'btn danger', type: 'button', onclick: wipeLocal }, '端末内のデータを消去'))));

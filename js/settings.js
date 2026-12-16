@@ -56,7 +56,9 @@ export const DEFAULT_SETTINGS = {
     autoRenew: true,               // OneDrive・Googleカレンダーのサインインを、切れる前に自動でつなぎ直す
   },
   minutes: {
-    auto: false,                   // true＝書き起こしが終わったら、続けて議事録（②）まで自動で作る
+    // true＝書き起こしが終わったら、続けて議事録（②）の作成とカレンダーの登録まで自動で行う（v2.9から初期値はオン。
+    // v2.8までの minutes.auto（初期値オフ）は使わず、新しい名前にして全員をオンに切り替える）
+    autoAll: true,
   },
   privacy: {
     localRetentionDays: 7,
@@ -75,7 +77,7 @@ const SHARED_KEYS = [
   ['gemini', 'transcribeModel'], ['gemini', 'textModel'], ['gemini', 'minutesModel'], ['gemini', 'language'], ['gemini', 'chunkMinutes'], ['gemini', 'tier'],
   ['google', 'clientId'], ['google', 'account'], ['google', 'calendarId'], ['google', 'autoCalendar'], ['google', 'relayUrl'], ['google', 'relayKey'], ['google', 'relayAt'],
   ['transcript', 'fillerLevel'], ['transcript', 'diarization'], ['transcript', 'skipSilence'],
-  ['memo', 'phrases'], ['privacy', 'calendarSummary'], ['budget', 'monthlyUsd'], ['minutes', 'auto'],
+  ['memo', 'phrases'], ['privacy', 'calendarSummary'], ['budget', 'monthlyUsd'], ['minutes', 'autoAll'],
 ];
 
 let current = null;

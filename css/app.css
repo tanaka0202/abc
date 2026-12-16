@@ -1,6 +1,6 @@
 /* AI会議補助 — スマホ（Android）を基本に、PCでは2列。落ち着いた「インク」の配色（v2.8） */
 :root {
-  --app-version: "2.8.0"; /* js/util.js の APP_VERSION と同じ値にする */
+  --app-version: "2.9.0"; /* js/util.js の APP_VERSION と同じ値にする */
   color-scheme: light dark;
   --bg: #f4f3ef; --surface: #ffffff; --surface-2: #faf9f6; --sunken: #efede7;
   --text: #1b1f2a; --text-2: #3e4453; --muted: #737680; --line: #e6e3dc; --line-2: #d7d3c9;
@@ -258,6 +258,16 @@ th { background: var(--sunken); font-weight: 600; }
 .status-line.ok::before { background: var(--ok); }
 .status-line.warn { background: var(--warn-soft); color: var(--warn); }
 .status-line.warn::before { background: var(--warn); }
+/* Geminiが止まったときの欄・カレンダーの自動登録の案内・利用額（v2.9） */
+.card.halt { border-color: color-mix(in srgb, var(--warn) 60%, var(--line)); background: linear-gradient(var(--warn-soft), var(--warn-soft)) top / 100% 4px no-repeat, var(--surface); }
+.card.halt h2 { color: var(--warn); }
+.card.halt ol { margin: 8px 0 0; padding-left: 1.4em; }
+.card.halt ol li { margin: 4px 0; }
+.cal-hint { margin: 10px 0 0; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--ink-soft); }
+.cal-hint p { margin: 0 0 8px; }
+.usage-box { margin: 12px 0; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--sunken); }
+.usage-box p { margin: 2px 0; }
+#sec-gcal { scroll-margin-top: 120px; }
 
 /* 通知・ダイアログ */
 .toast { position: fixed; left: 16px; right: 16px; bottom: calc(88px + env(safe-area-inset-bottom)); z-index: 50; width: fit-content; max-width: 560px; margin: 0 auto; padding: 12px 18px; border-radius: 14px; border: 1px solid rgba(255, 255, 255, 0.08); background: #1f2430; color: #f4f3ef; font-size: 0.9rem; line-height: 1.6; opacity: 0; pointer-events: none; transform: translateY(16px); transition: opacity 0.2s, transform 0.2s; box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.45); }

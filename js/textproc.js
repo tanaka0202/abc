@@ -570,15 +570,35 @@ export function costOf(rec, prices = DEFAULT_PRICES) {
   return ((rec.inTok || 0) * p.in + out * p.out) / 1e6;
 }
 
+/** 米国太平洋時間の日付（例：2026-12-16）。Geminiの1日の上限は太平洋時間の0時に戻り、Googleの請求の月も太平洋時間で区切られる */
+export function pacificDay(t) {
+  try {
+    const p = {};
+    for (const x of new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(t))) p[x.type] = x.value;
+    return p.year && p.month && p.day ? `${p.year}-${p.month}-${p.day}` : null;
+  } catch { return null; }
+}
+
+/** 請求の月（例：2026-12）。太平洋時間で区切る（使えない環境では端末の時刻） */
+export function billingMonth(t) {
+  const d = pacificDay(t);
+  if (d) return d.slice(0, 7);
+  const x = new Date(t);
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}`;
+}
+
+/** 今月の推定利用額が、月の利用上限の8割を超えたことを知らせるか（月に1回だけ） */
+export function capWarning(cost, cap, warnedMonth, month, ratio = 0.8) {
+  return Number(cap) > 0 && cost >= Number(cap) * ratio && warnedMonth !== month;
+}
+
 export function monthlySummary(records, now = Date.now(), prices = DEFAULT_PRICES) {
-  const d = new Date(now);
-  const key = `${d.getFullYear()}-${d.getMonth()}`;
+  const key = billingMonth(now);
   let cost = 0;
   let calls = 0;
   let audioSec = 0;
   for (const r of records || []) {
-    const rd = new Date(r.at);
-    if (`${rd.getFullYear()}-${rd.getMonth()}` !== key) continue;
+    if (billingMonth(r.at) !== key) continue;
     cost += costOf(r, prices);
     calls++;
     audioSec += r.audioSec || 0;
