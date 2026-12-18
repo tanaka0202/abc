@@ -15,11 +15,9 @@ export async function readJsonIfChanged(path, lastETag) {
   const item = await od.getItem(path);
   if (!item) return { missing: true };
   if (lastETag && item.eTag === lastETag) return { unchanged: true, eTag: item.eTag };
-  const url = item['@microsoft.graph.downloadUrl'];
-  if (!url) return { missing: true };
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`読み込み失敗 ${r.status}`);
-  const data = await r.json().catch(() => null);
+  // 中身は、読み直しと、Graphから直接受け取る方法を含めて読む（v3.0）
+  const data = await od.readItemContent(path, item, 'json').catch((e) => { if (e instanceof SyntaxError) return null; throw e; });
+  if (data === undefined) return { missing: true };
   return { data, eTag: item.eTag };
 }
 

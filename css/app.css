@@ -1,6 +1,6 @@
 /* AI会議補助 — スマホ（Android）を基本に、PCでは2列。落ち着いた「インク」の配色（v2.8） */
 :root {
-  --app-version: "2.9.0"; /* js/util.js の APP_VERSION と同じ値にする */
+  --app-version: "3.0.0"; /* js/util.js の APP_VERSION と同じ値にする */
   color-scheme: light dark;
   --bg: #f4f3ef; --surface: #ffffff; --surface-2: #faf9f6; --sunken: #efede7;
   --text: #1b1f2a; --text-2: #3e4453; --muted: #737680; --line: #e6e3dc; --line-2: #d7d3c9;
@@ -214,6 +214,10 @@ details.sub[open] { padding-bottom: 12px; }
 .list-item.static > span:first-child { flex: 1; }
 .unsaved-item { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 12px 0; border-top: 1px solid var(--line); }
 .unsaved-item:first-of-type { border-top: none; }
+.auto-line { margin-top: 4px; color: var(--ink); }
+.auto-line strong { font-variant-numeric: tabular-nums; margin: 0 3px; }
+.netcheck { margin: 10px 0; padding-left: 1.2em; }
+.netcheck li { margin: 4px 0; overflow-wrap: anywhere; }
 
 /* 詳細 */
 audio { width: 100%; margin: 10px 0 4px; }

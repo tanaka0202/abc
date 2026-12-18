@@ -80,7 +80,8 @@ export class Blackout {
    *   rec＝録音中、done＝録音を終えて保存するかの確認待ち、proc＝処理中
    * onPin / onMemo / onStop / onSave / onExit：各ボタンの処理
    */
-  constructor({ getStatus, onPin, onMemo, onStop, onSave, onSaveNext, onNext, onStandbyStart, onStandbyStop, onExit, holdToStop = true }) {
+  constructor({ getStatus, onPin, onMemo, onStop, onSave, onSaveNext, onNext, onDiscard, onStandbyStart, onStandbyStop, onExit, holdToStop = true }) {
+    this.onDiscard = onDiscard;
     this.onSaveNext = onSaveNext;
     this.onNext = onNext;
     this.onStandbyStart = onStandbyStart;
@@ -322,12 +323,14 @@ export class Blackout {
         iconButton('moon', '暗くする', () => this.darken())));
       rows.push(el('p', { class: 'bo-note' }, 'ほかの端末の「録音開始」で、この端末の録音が始まります。画面は消さないでください'));
     } else if (s.mode === 'done') {
-      rows.push(el('button', { class: 'bo-save', type: 'button', onclick: () => this.onSave() }, s.saveLabel || '保存して書き起こす'));
+      const auto = s.autoIn != null;
+      // v3.0：自動で保存するまでの間は「今すぐ保存」と「保存しない」を出す（何もしなければ、そのまま保存して書き起こしへ進む）
+      rows.push(el('button', { class: 'bo-save', type: 'button', onclick: () => this.onSave() }, auto ? '今すぐ保存して進める' : (s.saveLabel || '保存して書き起こす')));
       rows.push(el('button', { class: 'bo-next', type: 'button', onclick: () => this.onSaveNext() }, '保存して、次の会議の録音を始める'));
       rows.push(el('div', { class: 'bo-grid two' },
-        iconButton('back', '通常の画面に戻る', () => this.exit()),
+        auto && this.onDiscard ? iconButton('back', '保存しない', () => { this.exit(); this.onDiscard(); }) : iconButton('back', '通常の画面に戻る', () => this.exit()),
         iconButton('moon', '暗くする', () => this.darken())));
-      rows.push(el('p', { class: 'bo-note' }, 'まだ保存していません。録音はこの端末の中にあります。破棄は通常の画面で行えます'));
+      rows.push(el('p', { class: 'bo-note' }, auto ? '何もしなければ、自動で保存して進めます。保存しない場合は「保存しない」を押してください' : `${s.holdNote ? `${s.holdNote}。` : ''}まだ保存していません。録音はこの端末の中にあります。破棄は通常の画面で行えます`));
     } else {
       rows.push(el('button', { class: 'bo-next', type: 'button', onclick: () => this.onNext() }, '次の会議の録音を始める'));
       rows.push(el('div', { class: 'bo-grid two' },
@@ -355,7 +358,7 @@ export class Blackout {
     } else if (s.mode === 'done') {
       this.statusLine.append(
         el('span', { class: 'bo-proc' }, '録音を終了しました'),
-        el('span', { class: 'bo-saved' }, `長さ ${fmtTime(s.duration || 0)}`));
+        el('span', { class: 'bo-saved' }, s.autoIn != null ? `長さ ${fmtTime(s.duration || 0)}　あと${s.autoIn}秒で自動で保存します` : `長さ ${fmtTime(s.duration || 0)}`));
     } else {
       const fill = el('div', { class: 'bo-bar-fill' });
       fill.style.width = `${Math.round((s.progressRatio || 0) * 100)}%`;

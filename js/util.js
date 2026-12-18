@@ -121,7 +121,7 @@ export function isIOS() {
 export function isMobile() { return isAndroid() || isIOS(); }
 
 /** アプリの版。css/app.css の --app-version と同じ値にする（食い違いは、更新が途中であることを示す） */
-export const APP_VERSION = '2.9.0';
+export const APP_VERSION = '3.0.0';
 
 /**
  * スマホ・タブレットかどうか。Androidのタブレットや「PC版サイト」の設定では、
@@ -148,7 +148,15 @@ export function defaultDeviceName() {
 export function errorMessage(e) {
   if (!e) return '不明なエラー';
   if (typeof e === 'string') return e;
-  return e.userMessage || e.message || String(e);
+  if (e.userMessage) return e.userMessage;
+  // ブラウザの通信の失敗（「Failed to fetch」など）は、英語のまま出さず、分かる言葉にする（v3.0）
+  if (isNetworkError(e)) return `通信に失敗しました（${e.message}）。インターネットへの接続を確かめてください。続く場合は、ネットワーク・セキュリティソフト・ブラウザの拡張機能（広告ブロックなど）が通信を止めていないかを確かめ、設定の「通信の確認」を実行してください。`;
+  return e.message || String(e);
+}
+
+/** ブラウザの通信の失敗か（fetch が投げる TypeError。Chrome：Failed to fetch／Firefox：NetworkError…／Safari：Load failed） */
+export function isNetworkError(e) {
+  return !!e && e.name === 'TypeError' && /Failed to fetch|NetworkError|Load failed|network/i.test(String(e.message || ''));
 }
 
 export class AppError extends Error {

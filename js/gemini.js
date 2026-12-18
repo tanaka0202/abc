@@ -361,7 +361,10 @@ function audioBody(prefix, b64, suffix) {
 
 /** APIキーの確認 */
 export async function testApiKey(apiKey) {
-  const r = await fetch(`${API}/models?pageSize=50`, { headers: { 'x-goog-api-key': apiKey } });
+  let r;
+  try { r = await fetch(`${API}/models?pageSize=50`, { headers: { 'x-goog-api-key': apiKey } }); } catch (e) {
+    throw new AppError('Gemini（generativelanguage.googleapis.com）に接続できませんでした。インターネットへの接続を確かめてください。続く場合は、ネットワークやセキュリティソフト、ブラウザの拡張機能が通信を止めていないかを確かめてください。', { cause: e });
+  }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new AppError(`APIキーを確認できませんでした（${(j.error && j.error.message) || r.status}）`);
   return (j.models || []).map((m) => String(m.name || '').replace(/^models\//, ''));

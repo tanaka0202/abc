@@ -4,6 +4,8 @@ import { getSettings } from './settings.js';
 import { AppError, sleep, isMobile } from './util.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0/me/drive';
+// ファイルの中身をGraphから直接受け取る方法（contentStream。2026年12月時点ではベータ版。個人用OneDriveにも対応）
+const GRAPH_BETA = 'https://graph.microsoft.com/beta/me/drive';
 const SMALL_LIMIT = 4 * 1024 * 1024;
 // 分割アップロードの1回分（320KiBの倍数である必要がある）。PCは10MiBにして往復の回数を減らす。スマホは、回線が切れたときのやり直しが小さく済むよう5MiB
 const chunkSize = () => 320 * 1024 * (isMobile() ? 16 : 32);
@@ -54,7 +56,10 @@ export async function getItem(path) {
 
 export async function getMe() {
   const t = await token();
-  const r = await fetch('https://graph.microsoft.com/v1.0/me', { headers: { Authorization: `Bearer ${t}` } });
+  let r;
+  try { r = await fetch('https://graph.microsoft.com/v1.0/me', { headers: { Authorization: `Bearer ${t}` } }); } catch (e) {
+    throw new AppError('OneDrive（Microsoft Graph）に接続できませんでした（インターネットへの接続を確かめてください）。', { cause: e });
+  }
   if (!r.ok) throw new AppError('OneDriveのアカウント情報を取得できませんでした。');
   return r.json();
 }
@@ -124,6 +129,23 @@ export async function upload(path, data, contentType = 'application/octet-stream
 export const uploadText = (path, text, type = 'text/plain;charset=utf-8') => upload(path, text, type);
 export const uploadJson = (path, obj) => upload(path, JSON.stringify(obj, null, 1), 'application/json');
 
+/**
+ * 読んだ時点から誰も書き換えていない場合だけ保存する（If-Match）。書き換えられていたら false。
+ * 複数の端末が同じ会議を同時に処理し始めないよう、「この端末が処理する」という印を付けるのに使う。
+ */
+export async function uploadJsonIfMatch(path, obj, eTag) {
+  try {
+    await graph('PUT', `/root:/${encPath(path)}:/content`, {
+      headers: { 'Content-Type': 'application/json', 'If-Match': eTag },
+      body: new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' }),
+    });
+    return true;
+  } catch (e) {
+    if (e.status === 412 || e.status === 409) return false;
+    throw e;
+  }
+}
+
 async function uploadLarge(path, blob, onProgress) {
   const sess = await graph('POST', `/root:/${encPath(path)}:/createUploadSession`, {
     headers: { 'Content-Type': 'application/json' },
@@ -170,16 +192,150 @@ async function uploadLarge(path, blob, onProgress) {
   return result;
 }
 
-/** ファイルの内容を取得（Graphの /content は転送のためブラウザでは使えないので downloadUrl を使う） */
+// ---------------------------------------------------------------------------
+// ファイルの中身の読み込み（v3.0で強化）
+// ふだんは「ダウンロード用アドレス」（@microsoft.graph.downloadUrl。認証済みの一時的なアドレス）から読む。
+// 通信が途切れた場合は、新しいアドレスで2回まで読み直す。それでも読めない場合（ブラウザが読み込みを止めた・
+// ファイルの置き場所に届かない）は、Graphから直接受け取る方法（contentStream）で読む。
+// 直接受け取る方法で読めたブラウザは、次から先にそちらを使う。どちらでも読めなければ、原因の見当をつけて知らせる。
+// ---------------------------------------------------------------------------
+const STREAM_KEY = 'od_content_stream';
+let streamFirst = (() => { try { return localStorage.getItem(STREAM_KEY) === '1'; } catch { return false; } })();
+const isNetErr = (e) => !!e && (e.name === 'TypeError' || e.code === 'net');
+const hostOf = (u) => { try { return new URL(u).host; } catch { return ''; } };
+const nameOf = (p) => String(p).split('/').pop();
+
+/** ダウンロード用アドレスから読む。ファイルがなければ null。通信の失敗は code:'net' の誤りで返す */
+async function viaDownloadUrl(path, item) {
+  let lastErr = null;
+  let lastHost = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const it = attempt === 0 && item ? item : await getItem(path);
+    if (!it || it.folder) return null;
+    const url = it['@microsoft.graph.downloadUrl'];
+    if (!url) return null;
+    lastHost = hostOf(url);
+    let r;
+    try {
+      r = await fetch(url);
+    } catch (e) {
+      lastErr = e;
+      await sleep(700 * 2 ** attempt);
+      continue;
+    }
+    if (!r.ok) {
+      const err = new AppError(`OneDriveから「${nameOf(path)}」を読み込めませんでした（${r.status}）`);
+      err.status = r.status;
+      throw err;
+    }
+    return { r, item: it, url };
+  }
+  const err = new AppError(`OneDriveから「${nameOf(path)}」を読み込めませんでした（通信の失敗）`, { cause: lastErr });
+  err.code = 'net';
+  err.host = lastHost;
+  throw err;
+}
+
+/** Graphから直接受け取る（contentStream） */
+async function viaStream(path) {
+  const r = await graph('GET', `${GRAPH_BETA}/root:/${encPath(path)}:/contentStream`, { raw: true, allow404: true });
+  return r ? { r } : null;
+}
+
+/** 中身を読む：どちらの方法で読んだかも返す（how：'url'｜'stream'） */
+async function fetchContent(path, item = null) {
+  const order = streamFirst ? ['stream', 'url'] : ['url', 'stream'];
+  const errs = {};
+  for (const how of order) {
+    try {
+      if (how === 'url') {
+        const res = await viaDownloadUrl(path, item);
+        if (!res) return null;
+        return { ...res, how };
+      }
+      const res = await viaStream(path);
+      if (!res) return null;
+      if (!streamFirst) {
+        streamFirst = true;
+        try { localStorage.setItem(STREAM_KEY, '1'); } catch { /* 無視 */ }
+        noteNet(`OneDriveのダウンロード用アドレス（${(errs.url && errs.url.host) || '不明'}）から読めなかったため、Graphから直接受け取る方法に切り替えました`);
+      }
+      return { ...res, item, how };
+    } catch (e) {
+      // 通信以外の誤り（ファイルの読み込みの失敗の応答など）は、ダウンロード用アドレスの方法なら、そのまま知らせる
+      if (how === 'url' && !isNetErr(e)) throw e;
+      errs[how] = e;
+    }
+  }
+  throw await explainReadFailure(path, errs);
+}
+
+/** 読めなかった原因の見当をつけて、分かりやすく知らせる */
+async function explainReadFailure(path, errs) {
+  const name = nameOf(path);
+  const host = (errs.url && errs.url.host) || '';
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const e = new AppError(`インターネットに接続されていないため、OneDriveから「${name}」を読み込めませんでした。接続を確かめてから、もう一度お試しください。`);
+    e.code = 'net';
+    return e;
+  }
+  // ファイルの置き場所に「届く」か（ブラウザの読み込みの許可を問わない送り方で確かめる）：届くなら、ブラウザが読み込みを止めた
+  let reach = null;
+  if (host) {
+    try { await fetch(`https://${host}/`, { method: 'HEAD', mode: 'no-cors', cache: 'no-store' }); reach = true; } catch { reach = false; }
+  }
+  const detail = `（ファイルの置き場所：${host || '不明'}。Graphからの直接の受け取り：${errs.stream ? errorText(errs.stream) : '未実行'}）`;
+  const msg = reach
+    ? `OneDriveから「${name}」を読み込めませんでした。OneDriveには届いていますが、ブラウザが読み込みを止めました（OneDriveの側の仕組みの変更で、ブラウザのアプリからの読み込みが許可されていない可能性があります）。設定の「通信の確認」の結果を、開発者にお知らせください${detail}`
+    : `OneDriveのファイルの置き場所に接続できませんでした（「${name}」の読み込み）。会社や施設のネットワーク、セキュリティソフト、広告ブロックなどのブラウザの拡張機能が、通信を止めていないかを確かめてください${detail}`;
+  noteNet(msg);
+  const e = new AppError(msg);
+  e.code = 'net';
+  e.host = host;
+  return e;
+}
+
+function errorText(e) { return (e && (e.message || String(e))) || ''; }
+
+/** 通信の問題を、改善の記録に残す（あとで「改善の記録」から確かめられるように） */
+function noteNet(text) {
+  import('./usage.js').then((m) => m.logKaizen('network', text)).catch(() => {});
+}
+
+/** ファイルの内容を取得する（v3.0：読み直しと、Graphから直接受け取る方法を含む） */
 export async function download(path, as = 'text') {
   const item = await getItem(path);
   if (!item || item.folder) return null;
+  const res = await fetchContent(path, item);
+  if (!res) return null;
+  const body = as === 'blob' ? await res.r.blob() : as === 'json' ? await res.r.json() : await res.r.text();
+  return { body, eTag: item.eTag, item, how: res.how };
+}
+
+/** すでに取得したファイルの情報（item）から中身を読む（変更の有無を見てから読む場合） */
+export async function readItemContent(path, item, as = 'json') {
+  const res = await fetchContent(path, item);
+  if (!res) return null;
+  return as === 'blob' ? res.r.blob() : as === 'json' ? res.r.json() : res.r.text();
+}
+
+/**
+ * 通信の確認（設定画面の「通信の確認」）：OneDriveのファイルを、ダウンロード用アドレスと、Graphからの直接の受け取りの両方で読んでみる。
+ * 戻り値：{ graph, url: { ok, host, reach, error }, stream: { ok, error } }
+ */
+export async function diagnoseRead(path) {
+  const out = { graph: false, url: { ok: false, host: '', reach: null, error: '' }, stream: { ok: false, error: '' } };
+  let item = null;
+  try { item = await getItem(path); out.graph = !!item; } catch (e) { out.graphError = errorText(e); return out; }
+  if (!item) return out;
   const url = item['@microsoft.graph.downloadUrl'];
-  if (!url) return null;
-  const r = await fetch(url);
-  if (!r.ok) throw new AppError(`OneDriveから読み込めませんでした（${r.status}）`);
-  const body = as === 'blob' ? await r.blob() : as === 'json' ? await r.json() : await r.text();
-  return { body, eTag: item.eTag, item };
+  out.url.host = hostOf(url);
+  try { const r = await fetch(url, { cache: 'no-store' }); out.url.ok = r.ok; if (!r.ok) out.url.error = `応答 ${r.status}`; } catch (e) {
+    out.url.error = errorText(e);
+    try { await fetch(`https://${out.url.host}/`, { method: 'HEAD', mode: 'no-cors', cache: 'no-store' }); out.url.reach = true; } catch { out.url.reach = false; }
+  }
+  try { const res = await viaStream(path); out.stream.ok = !!res && res.r.ok; } catch (e) { out.stream.error = errorText(e); }
+  return out;
 }
 
 export async function readJson(path) {

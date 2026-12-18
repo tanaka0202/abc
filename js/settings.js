@@ -34,7 +34,12 @@ export const DEFAULT_SETTINGS = {
     autoGainControl: true,
     echoCancellation: false,
     holdToStop: true,
-    autoSave: false,               // false＝録音終了後、ボタンを押してから①（保存・書き起こし）を始める
+    // v3.0：録音を終えたら、確認なしで保存し、書き起こし・議事録・カレンダーの登録まで自動で進める（初期値オン）。
+    // 終えてから autoDelaySec 秒の間は「保存しない」を選べる。askShortSec 秒より短い録音と、ほとんど無音の録音は、保存するか確かめる。
+    // （v2.9までの autoSave（初期値オフ）は使わない）
+    autoProcess: true,
+    autoDelaySec: 8,
+    askShortSec: 60,
     darkOnStart: 'auto',           // 録音開始で画面を黒くする：'auto'（スマホ・タブレットのみ）|'on'|'off'
     audioFormat: 'm4a',            // OneDriveに保存する録音データの形式：'m4a'（AACで圧縮。小さい）|'wav'（無圧縮。大きい）
   },
@@ -51,6 +56,10 @@ export const DEFAULT_SETTINGS = {
     pollSec: 5,
     // 書き起こしを行う端末：'auto'＝スマホ・タブレットは保存だけ行い、PCが書き起こす／'yes'＝この端末で書き起こす／'no'＝この端末では書き起こさない
     transcribe: 'auto',
+    // v3.0（PCのみ）：画面が見えていなくても（最小化・ほかのアプリの裏）、ほかの端末が保存した会議を自動で処理する
+    background: true,
+    // v3.0（PCのみ）：このPCで録音している間も、前の会議の書き起こしを進める（スマホ・タブレットは、録音を優先して待つ）
+    transcribeWhileRecording: true,
   },
   connection: {
     autoRenew: true,               // OneDrive・Googleカレンダーのサインインを、切れる前に自動でつなぎ直す
@@ -91,6 +100,8 @@ export async function loadSettings() {
   const oldRec = (saved && saved.recording) || {};
   if (oldRec.blackout === false && oldRec.darkOnStart === undefined) { current.recording.darkOnStart = 'off'; changed = true; }
   if ('blackout' in current.recording || 'autoStep1' in current.recording) { delete current.recording.blackout; delete current.recording.autoStep1; changed = true; }
+  // v3.0：「確認なしで①を始める」（autoSave）は、「録音を終えたら自動で最後まで」（autoProcess、初期値オン）に置き換えた
+  if ('autoSave' in current.recording) { delete current.recording.autoSave; changed = true; }
   if (!current.deviceId) { current.deviceId = uuid().slice(0, 8); changed = true; }
   if (!current.deviceName) { current.deviceName = defaultDeviceName(); changed = true; }
   if (changed) await kvSet('settings', current);

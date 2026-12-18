@@ -605,3 +605,42 @@ export function monthlySummary(records, now = Date.now(), prices = DEFAULT_PRICE
   }
   return { cost, calls, audioSec };
 }
+
+// ---------------------------------------------------------------------------
+// v3.0：録音を終えたら自動で最後まで
+// ---------------------------------------------------------------------------
+/**
+ * 録音を終えたとき、確認なしで保存してよいか。短すぎる録音（誤って始めた録音など）と、
+ * ほとんど無音の録音（マイクの不調など）は、保存するか確かめる。'short'｜'silent'｜null
+ */
+export function autoHoldReason(durationSec, zeroSec, minSec = 60) {
+  const d = Number(durationSec) || 0;
+  if (d < (Number(minSec) || 0)) return 'short';
+  if (d > 0 && (Number(zeroSec) || 0) / d >= 0.9) return 'silent';
+  return null;
+}
+
+/**
+ * 自動で処理する端末（PC）の状態をまとめる。list：_app/workers の中身。
+ * 'ok'＝動いている（最近の知らせがあり、Geminiも止まっていない）／'halted'＝動いているがGeminiが止まっている／'none'＝動いていない
+ * 画面が見えていなくても処理できる端末（bg）か、画面を開いている端末だけを数える。
+ */
+export function workerSummary(list, { now = Date.now(), selfId = '', freshMs = 10 * 60 * 1000 } = {}) {
+  const others = (list || []).filter((w) => w && w.deviceId && w.deviceId !== selfId);
+  const byRecent = [...others].sort((a, b) => (b.at || 0) - (a.at || 0));
+  const fresh = byRecent.filter((w) => now - (w.at || 0) < freshMs && (w.bg || w.visible));
+  const ready = fresh.find((w) => !w.halted);
+  if (ready) return { state: 'ok', worker: ready };
+  if (fresh.length) return { state: 'halted', worker: fresh[0] };
+  return { state: 'none', last: byRecent[0] || null };
+}
+
+/** 「○分前」の言い方 */
+export function agoText(ms) {
+  const m = Math.max(0, Math.floor((Number(ms) || 0) / 60000));
+  if (m < 1) return 'たった今';
+  if (m < 60) return `${m}分前`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}時間前`;
+  return `${Math.round(h / 24)}日前`;
+}

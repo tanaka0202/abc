@@ -254,7 +254,7 @@ async function msFinish(clientId, data, verifier) {
     code_verifier: verifier,
     scope: MS_SCOPES,
   });
-  const r = await fetch(`${MS_AUTHORITY}/token`, { method: 'POST', body });
+  const r = await tokenFetch(body);
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new AppError(`Microsoftのサインインに失敗しました：${j.error_description || j.error || r.status}`);
   await saveMsTokens(j, true);
@@ -276,12 +276,26 @@ async function saveMsTokens(j, fresh = false) {
 
 const MS_MAX_AGE = 23.5 * 3600_000; // ブラウザ向けアプリの更新用トークンは、サインインから約24時間で使えなくなる
 
+/** Microsoftのサインインの窓口に送る。通信が途切れたら2回まで送り直し、だめなら分かる言葉で知らせる（v3.0） */
+async function tokenFetch(body) {
+  let last = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { return await fetch(`${MS_AUTHORITY}/token`, { method: 'POST', body }); } catch (e) {
+      last = e;
+      await new Promise((r) => setTimeout(r, 800 * 2 ** attempt));
+    }
+  }
+  const err = new AppError('Microsoftのサインインの更新で、通信できませんでした（login.microsoftonline.com）。インターネットへの接続を確かめてください。続く場合は、ネットワークやセキュリティソフトが、Microsoftのサインインの窓口への通信を止めていないかを確かめてください。', { cause: last });
+  err.code = 'net';
+  return Promise.reject(err);
+}
+
 let msRefreshing = null;
 function msRefresh(clientId, t) {
   if (!msRefreshing) {
     msRefreshing = (async () => {
       const body = new URLSearchParams({ client_id: clientId, grant_type: 'refresh_token', refresh_token: t.refreshToken, scope: MS_SCOPES });
-      const r = await fetch(`${MS_AUTHORITY}/token`, { method: 'POST', body });
+      const r = await tokenFetch(body);
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
         if (j.error === 'invalid_grant' || j.error === 'interaction_required') {

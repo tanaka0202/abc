@@ -55,6 +55,15 @@ const S = {
   status: { ms: false, google: false },
   level: -100,
   halt: null,           // Geminiが止まっている（月の利用上限・前払い残高0・1日の上限）{ code, message, apiMessage, at, items }
+  // v3.0：録音を終えたら自動で最後まで
+  autoPend: null,       // 録音を終えた後、自動で保存を始めるまでの待ち { id, at }（この間は「保存しない」を選べる）
+  autoTimer: null,
+  holdReason: null,     // 自動で保存せず、確かめている理由（'short'＝短い録音／'silent'＝ほとんど無音）
+  procPause: null,      // この端末の書き起こしを、録音のために一時停止する合図（スマホ・タブレット）
+  leader: false,        // このブラウザで、自動処理を受け持つ画面か（同じPCで複数の画面を開いても、1つだけが処理する）
+  hiddenSince: 0,       // 画面が見えなくなった時刻（0＝見えている）
+  hbAt: 0, hbSig: '',   // 在席の知らせを最後に書いた時刻と内容
+  workers: null,        // 自動で処理する端末（PC）の状態（スマホ側で表示する）{ state, worker, last, at }
 };
 const watcher = new LiveWatcher({ onChange: onRemoteChange, onStandby: onRemoteStandby, onError: () => {} });
 
@@ -114,6 +123,8 @@ async function boot() {
   const rt = await kvGet('remoteTarget');
   if (rt && Date.now() - (rt.savedAt || 0) < 24 * 3600 * 1000) S.remote = rt;
 
+  S.hiddenSince = document.visibilityState === 'visible' ? 0 : Date.now();
+  electLeader();
   bindNav();
   render();
   if (setupRaw) offerSetupImport(setupRaw);
@@ -127,7 +138,12 @@ async function boot() {
   if (new URLSearchParams(location.search).get('action') === 'record') setTimeout(() => { const b = $('#btn-start'); if (b) b.focus(); }, 300);
 
   window.addEventListener('beforeunload', (e) => { if (S.rec || S.proc || S.queue.length) { e.preventDefault(); e.returnValue = ''; } });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { refreshRemoteMemos(); keepConnections(); } });
+  document.addEventListener('visibilitychange', () => {
+    const vis = document.visibilityState === 'visible';
+    S.hiddenSince = vis ? 0 : Date.now();
+    if (vis) { refreshRemoteMemos(); keepConnections(); scanWaiting(); refreshWorkers(); }
+    writeHeartbeat(true);
+  });
   // 利用者が操作を始めたら、画面ごとの移動（つなぎ直し）はしない
   const touched = () => { S.touched = true; };
   window.addEventListener('pointerdown', touched, { capture: true, once: true });
@@ -139,6 +155,9 @@ async function boot() {
   setInterval(pollRemoteMeta, 10000);
   setInterval(pollAwaiting, 20000);
   setInterval(scanWaiting, 30000);
+  // v3.0：自動で処理する端末（PC）は、数分ごとに在席を知らせる。保存だけ行う端末（スマホ）は、PCの状態をときどき確かめる
+  setInterval(() => writeHeartbeat(), 60 * 1000);
+  setInterval(() => { if (!transcribesHere() && document.visibilityState === 'visible') refreshWorkers(); }, 3 * 60 * 1000);
   // 開いたままの間に、上限が戻った（1日の上限は太平洋時間の0時、月の利用上限は月の初め）
   setInterval(() => { if (S.halt && haltExpired(S.halt)) resumeHalt({ auto: true }); }, 5 * 60 * 1000);
   refreshUnsaved();
@@ -152,6 +171,8 @@ async function boot() {
   setInterval(retryCal, 2 * 60 * 1000);
   window.addEventListener('online', retryCal);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') retryCal(); });
+  // 画面テスト用の入口（テストで __mtgrecTest を用意したときだけ。ふだんは何もしない）
+  if (globalThis.__mtgrecTest) Object.assign(globalThis.__mtgrecTest, { S, keepConnections: (o) => keepConnections(o), scanWaiting: (f) => scanWaiting(f), writeHeartbeat: (f) => writeHeartbeat(f) });
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +228,7 @@ async function keepConnections({ startup = false } = {}) {
         renderHeader();
         if (!was) afterMsReady();
       } else if (needs.ms === 'expired' && startup && (await bounceIfNeeded({ only: 'ms' }))) return;
+      else if (!ok && needs.ms === 'expired' && (await backgroundBounce())) return;
     }
     if (needs.google !== 'no') {
       const ok = await googleSilent(st.google.clientId, st.google.account, { timeoutMs: startup ? 5000 : 8000 });
@@ -271,6 +293,9 @@ async function afterMsReady() {
     }
   } catch { /* 無視 */ }
   scanWaiting();
+  writeHeartbeat(true);
+  if (!transcribesHere()) refreshWorkers();
+  resumeAutoSaves(); // 自動で保存する前にアプリが閉じられた録音を、保存して進める
 }
 
 async function uploadVocab(v) {
@@ -361,6 +386,17 @@ function renderHeader() {
     const calOk = relay ? relayHealthy() : S.status.google;
     box.appendChild(chip(calOk ? 'カレンダー ✓' : relay ? 'カレンダー 要確認' : 'カレンダー 要更新', calOk ? 'ok' : relay ? 'warn' : 'muted'));
   }
+  if (ss.onedrive && ss.gemini && workerOn(st)) {
+    const c = chip(S.leader ? '自動処理 ✓' : '自動処理（別の画面）', S.leader ? 'ok' : 'muted');
+    c.title = S.leader ? 'このPCは、ほかの端末が保存した会議の書き起こし・議事録・カレンダーの登録を、自動で行います（最小化しても動きます。閉じると止まります）' : '同じPCで開いている、別のこのアプリの画面が、自動処理を受け持っています';
+    box.appendChild(c);
+  } else if (ss.onedrive && !transcribesHere() && S.workers) {
+    const w = S.workers;
+    const name = (w.worker && w.worker.deviceName) || (w.last && w.last.deviceName) || 'PC';
+    const c = w.state === 'ok' ? chip('PC ✓', 'ok') : w.state === 'halted' ? chip('PC Gemini停止', 'warn') : chip('PC 未起動', 'muted');
+    c.title = w.state === 'ok' ? `${name}が自動で処理します` : w.state === 'halted' ? `${name}のGeminiが止まっています` : `書き起こしをするPCが動いていません${w.last ? `（最後の確認：${tp.agoText(Date.now() - (w.last.at || 0))}）` : ''}`;
+    box.appendChild(c);
+  }
   if (S.rec) box.appendChild(chip(`録音中 ${fmtTime(S.rec.elapsed)}`, 'rec'));
   else if (S.standbyAgent) box.appendChild(chip('待機中', 'warn'));
   else if (S.remote && S.remote.status === 'recording') box.appendChild(chip(`${S.remote.deviceName}で録音中`, 'live'));
@@ -438,6 +474,8 @@ async function setHalt(e, item) {
   await kvSet('ai_halt', S.halt);
   renderHeader();
   renderHalt();
+  S.hbAt = 0; // ほかの端末（スマホ）に、Geminiが止まったことをすぐ知らせる
+  writeHeartbeat(true);
   if (first) toast('Geminiが止まりました。理由と再開のしかたを、「会議」の画面の上に表示しています。', 'error', 10000);
 }
 
@@ -448,6 +486,8 @@ async function resumeHalt({ quiet = false, auto = false } = {}) {
   await kvSet('ai_halt', null);
   renderHeader();
   renderHalt();
+  S.hbAt = 0;
+  writeHeartbeat(true);
   if (!h) return;
   if (auto) toast('Geminiの上限が戻ったので、止まっていた会議の処理を再開します。', 'ok', 6000);
   else if (!quiet) toast('再開します。止まっていた会議を、続きから処理します。', 'ok', 6000);
@@ -658,8 +698,8 @@ function renderRec() {
       el('div', { class: 'row' },
         el('button', { class: 'btn', type: 'button', onclick: () => quickMemo('star') }, '★ ここをピン留め'),
         el('button', { class: 'btn', type: 'button', onclick: enterDark }, '画面を黒くする')),
-      holdButton(st.recording.autoSave ? '録音を終了して保存・書き起こし' : '録音を終了', () => handleStop(false), { className: 'danger wide big', enabled: st.recording.holdToStop, hint: '長押しで終了' }),
-      st.recording.autoSave ? null : el('p', { class: 'muted small' }, '終了しても、すぐには保存しません。終了後に「保存」か「破棄」を選びます。'),
+      holdButton('録音を終了', () => handleStop(false), { className: 'danger wide big', enabled: st.recording.holdToStop, hint: '長押しで終了' }),
+      el('p', { class: 'muted small' }, st.recording.autoProcess !== false ? `終了すると、${autoDelaySec()}秒後に自動で保存し、書き起こし・議事録・カレンダーまで進めます（その間は「保存しない」も選べます）。` : '終了しても、すぐには保存しません。終了後に「保存」か「破棄」を選びます。'),
       el('p', { class: 'muted small' }, '録音中は画面をつけたまま、このアプリを表示しておいてください（画面のスリープは自動で防いでいます）。目立たせたくないときは「画面を黒くする」を押してください。2回タップで操作が出ます。')));
     updateMeter();
     return;
@@ -771,6 +811,8 @@ async function handleStart(opts = {}) {
   if (btn) btn.disabled = true;
   const auto = !!(opts.remote || opts.quick);
   try {
+    // 録音を終えた会議が、自動で保存するまでの待ちの間だった：待たずに保存へ回す（保存は、次の会議の録音中に進む）
+    if (S.autoPend && S.pending && S.pending.id === S.autoPend.id) await flushAutoSave();
     if (S.standbyAgent) { const a = S.standbyAgent; S.standbyAgent = null; releaseStandbyWake(); await a.stop('off'); }
     // 前の会議の確認待ちの発信は止める（前の会議は「未保存の録音」に残る）
     if (S.publisher) { S.publisher.drop(); S.publisher = null; }
@@ -855,6 +897,9 @@ async function handleStart(opts = {}) {
     if (S.bo && S.bo.active) { S.bo.hidePanel(); S.bo.holdToStop = st.recording.holdToStop; }
     else if (dark === 'on' || (dark !== 'off' && isTouchDevice())) enterDark();
     if (opts.remote) { try { if (navigator.vibrate) navigator.vibrate(120); } catch { /* 無視 */ } }
+    pauseForRecording();
+    writeHeartbeat(true);
+    processQueue();
     return true;
   } catch (e) {
     toast(errorMessage(e), 'error', 8000);
@@ -916,26 +961,85 @@ async function handleStop() {
   } catch (e) {
     toast(errorMessage(e), 'error');
   }
-  // 確認なしで保存する設定のとき：そのまま保存へ（黒い画面なら黒いまま進め、終わったら戻す）
-  if (ok && st0.recording.autoSave && st0.onedrive.clientId) {
-    if (S.publisher) { await S.publisher.stop('processing'); S.publisher = null; }
-    S.darkProc = dark;
-    if (dark) S.bo.hidePanel();
-    await refreshUnsaved();
-    render();
-    if (!dark) toast(`録音を終了しました（${fmtTime(s.durationSec)}）`, 'ok');
-    runStep1UI(s);
-    return;
-  }
-  // 既定：保存するか破棄するかを、ボタンで選んでもらう（不要な録音を保存しないため）
+  // v3.0：録音を終えたら、確認なしで保存し、書き起こし・議事録・カレンダーの登録まで自動で進める。
+  // 終えてから数秒（初期値8秒）は「保存しない」を選べる。短すぎる録音・ほとんど無音の録音は、保存するか確かめる
+  const autoOn = ok && st0.recording.autoProcess !== false && !!st0.onedrive.clientId;
+  const hold = autoOn ? tp.autoHoldReason(s.durationSec, s.zeroSec, st0.recording.askShortSec ?? 60) : null;
   S.pending = ok ? s : null;
+  S.holdReason = hold;
   if (S.publisher) { try { await S.publisher.hold(); } catch { /* 無視 */ } }
   holdPendingWake();
+  if (autoOn && !hold) startAutoSave(s);
   await refreshUnsaved();
   render();
-  if (dark) S.bo.showPanel(); // 黒い画面のまま、「保存して書き起こす」を出す
-  else if (ok) toast(`録音を終了しました（${fmtTime(s.durationSec)}）。保存するか、破棄するかを選んでください。`, 'ok', 6000);
+  if (dark) S.bo.showPanel(); // 黒い画面のまま、自動で保存するまでの秒数と「保存しない」を出す
+  else if (ok && autoOn && !hold) toast(`録音を終了しました（${fmtTime(s.durationSec)}）。${autoDelaySec()}秒後に、自動で保存して${transcribesHere() ? '書き起こし・議事録の作成まで進めます' : '、書き起こしはPCで自動で進めます'}（「保存しない」も選べます）。`, 'ok', 6000);
+  else if (ok) toast(`録音を終了しました（${fmtTime(s.durationSec)}）。${hold ? `${holdText(hold)}。` : ''}保存するか、破棄するかを選んでください。`, 'ok', 7000);
   processQueue(); // 録音中は待たせていた書き起こしがあれば、再開する
+}
+
+/** 自動で保存しない理由の説明 */
+function holdText(code) {
+  if (code === 'silent') return '録音のほとんどが無音のため、自動では保存していません';
+  const sec = Number(getSettings().recording.askShortSec ?? 60);
+  const len = sec >= 60 && sec % 60 === 0 ? `${sec / 60}分` : `${sec}秒`;
+  return `短い録音（${len}未満）のため、自動では保存していません`;
+}
+
+const autoDelaySec = () => Math.max(0, Math.min(60, Number(getSettings().recording.autoDelaySec ?? 8)));
+
+/** 録音を終えた会議を、数秒後に自動で保存する（その間は「保存しない」を選べる） */
+function startAutoSave(s) {
+  clearTimeout(S.autoTimer);
+  S.autoPend = { id: s.id, at: Date.now() + autoDelaySec() * 1000 };
+  // 待ちの間にアプリが閉じられても、次に開いたときに保存できるよう、端末内の記録にも残す
+  s.autoSaveAt = S.autoPend.at;
+  putSession(s).catch(() => {});
+  const tick = async () => {
+    const a = S.autoPend;
+    if (!a || a.id !== s.id || !S.pending || S.pending.id !== s.id) return;
+    const left = a.at - Date.now();
+    if (left > 0) {
+      const c = $('#auto-count');
+      if (c) c.textContent = String(Math.ceil(left / 1000));
+      S.autoTimer = setTimeout(tick, Math.min(1000, left));
+      return;
+    }
+    S.autoPend = null;
+    await savePending(s);
+  };
+  S.autoTimer = setTimeout(tick, 0);
+}
+
+function stopAutoSave() {
+  clearTimeout(S.autoTimer);
+  S.autoTimer = null;
+  S.autoPend = null;
+}
+
+/**
+ * 自動で保存するはずだった録音が、保存されないまま残っている（待ちの間にアプリが閉じられた・端末がアプリを止めた）：
+ * 次に開いたときに、保存して進める
+ */
+async function resumeAutoSaves() {
+  if (getSettings().recording.autoProcess === false) return;
+  try {
+    const left = (await listSessions()).filter((x) => isUnsaved(x) && x.autoSaveAt
+      && !(S.pending && S.pending.id === x.id) && !S.queue.some((q) => q.id === x.id) && !(S.proc && S.proc.sessionId === x.id));
+    if (!left.length) return;
+    for (const x of left) enqueueFor(x);
+    toast(`前回、自動で保存する前に閉じた録音（${left.length}件）を保存して進めます。`, 'ok', 7000);
+    await refreshUnsaved();
+    render();
+    processQueue();
+  } catch { /* 次回 */ }
+}
+
+/** 自動で保存するまでの残り秒数（待っていなければ null） */
+function autoLeftSec() {
+  const a = S.autoPend;
+  if (!a || !S.pending || S.pending.id !== a.id) return null;
+  return Math.max(0, Math.ceil((a.at - Date.now()) / 1000));
 }
 
 /** 確認待ちの間、もう一方の端末からの保存の指示を受けられるよう、最長10分は画面を消さない */
@@ -982,26 +1086,35 @@ function renderUnsaved() {
   if (!box) return;
   clear(box);
   if (!S.unsaved.length) return;
+  const left = autoLeftSec();
+  const autoId = left != null ? S.autoPend.id : null;
   const card = el('section', { class: 'card pending-card' },
     el('h2', {}, S.unsaved.length > 1 ? `まだ保存していない録音（${S.unsaved.length}件）` : '録音を終了しました（まだ保存していません）'),
-    el('p', { class: 'muted small' }, `録音はこの端末の中にあります。必要な録音だけ「${saveLabel()}」を押してください。保存は、次の会議の録音中でも進みます。`));
+    el('p', { class: 'muted small' }, autoId
+      ? '何もしなければ、自動で保存して、書き起こし・議事録の作成・カレンダーの登録まで進めます。保存しない録音は「保存しない（破棄）」を押してください。次の会議の録音は、すぐに始められます。'
+      : `録音はこの端末の中にあります。必要な録音だけ「${saveLabel()}」を押してください。保存は、次の会議の録音中でも進みます。`));
   S.unsaved.forEach((u, i) => {
     const first = i === 0;
+    const isAuto = u.id === autoId;
+    const held = S.pending && S.pending.id === u.id && S.holdReason;
     card.appendChild(el('div', { class: 'unsaved-item' },
       el('div', {},
         el('strong', {}, u.title || '（無題）'),
         el('div', { class: 'muted small' }, `${fmtDateTime(u.startedAt || u.createdAt)}　長さ ${fmtTime(u.durationSec || 0)}${u.imported ? '　取り込み' : ''}`),
+        isAuto ? el('div', { class: 'auto-line small' }, 'あと', el('strong', { id: 'auto-count' }, String(left)), '秒で、自動で保存して進めます') : null,
+        held ? el('div', { class: 'warn small', id: 'hold-note' }, `${holdText(S.holdReason)}。`) : null,
         u.zeroSec >= 10 ? el('div', { class: 'warn small' }, `このうち約${fmtTime(u.zeroSec)}は、まったく音が入っていません。`) : null),
       el('div', { class: 'row' },
-        el('button', { class: 'btn primary', type: 'button', id: first ? 'btn-save-rec' : null, onclick: () => savePending(u) }, `① ${saveLabel()}`),
-        el('button', { class: 'btn danger', type: 'button', id: first ? 'btn-discard-rec' : null, onclick: () => discardPending(u) }, '破棄'))));
+        el('button', { class: 'btn primary', type: 'button', id: first ? 'btn-save-rec' : null, onclick: () => savePending(u) }, isAuto ? '今すぐ保存して進める' : `① ${saveLabel()}`),
+        el('button', { class: 'btn danger', type: 'button', id: first ? 'btn-discard-rec' : null, onclick: () => discardPending(u) }, isAuto ? '保存しない（破棄）' : '破棄'))));
   });
   box.appendChild(card);
 }
 
 /** 「保存して書き起こす」：保存の待ち行列に入れる。next＝続けて次の会議の録音を始める */
 async function savePending(s, { next = false } = {}) {
-  if (S.pending && S.pending.id === s.id) S.pending = null;
+  if (S.autoPend && S.autoPend.id === s.id) stopAutoSave();
+  if (S.pending && S.pending.id === s.id) { S.pending = null; S.holdReason = null; }
   releasePendingWake();
   if (S.publisher && S.publisher.session.id === s.id) { const p = S.publisher; S.publisher = null; await p.stop('processing').catch(() => {}); }
   const dark = !!(S.bo && S.bo.active);
@@ -1014,13 +1127,32 @@ async function savePending(s, { next = false } = {}) {
   return processQueue();
 }
 
+/** 自動で保存するまでの待ちをやめて、すぐ保存の待ち行列に入れる（処理は、次の録音が始まってから進める） */
+async function flushAutoSave() {
+  const s = S.pending;
+  stopAutoSave();
+  if (!s) return;
+  S.pending = null;
+  S.holdReason = null;
+  releasePendingWake();
+  if (S.publisher && S.publisher.session.id === s.id) { const p = S.publisher; S.publisher = null; await p.stop('processing').catch(() => {}); }
+  enqueueFor(s);
+  await refreshUnsaved();
+}
+
 /** 「この録音を破棄」：確かめたうえで、端末内の録音と、録音開始時に作ったOneDriveのフォルダを消す */
 async function discardPending(s) {
   if ((S.proc && S.proc.sessionId === s.id) || S.queue.some((q) => q.id === s.id)) { toast('この録音は、保存の処理中です', 'warn'); return; }
+  // 自動で保存するまでの待ちの間なら、確かめている間は待ちを止める（「やめる」なら、もう一度数え直す）
+  const wasAuto = !!(S.autoPend && S.autoPend.id === s.id);
+  if (wasAuto) stopAutoSave();
   const ok = await confirmDialog(`「${s.title}」の録音（${fmtTime(s.durationSec)}）と、この会議のメモを破棄します。元に戻せません。よろしいですか。`, { ok: '破棄する', cancel: 'やめる', danger: true });
-  if (!ok) return;
+  if (!ok) {
+    if (wasAuto && S.pending && S.pending.id === s.id) { startAutoSave(s); renderUnsaved(); }
+    return;
+  }
   try {
-    if (S.pending && S.pending.id === s.id) S.pending = null;
+    if (S.pending && S.pending.id === s.id) { S.pending = null; S.holdReason = null; }
     releasePendingWake();
     if (S.publisher && S.publisher.session.id === s.id) { const p = S.publisher; S.publisher = null; await p.stop('discarded').catch(() => {}); }
     const r = await pipe.discardSession(s);
@@ -1050,16 +1182,19 @@ function enqueueFor(s, { forceTranscribe = false } = {}) {
 }
 
 /**
- * 待ち行列を1件ずつ処理する。保存は録音中でも行う。書き起こしは、この端末が録音している間は待つ
- * （録音を安定させるため。保存だけ先に済ませ、書き起こしは録音の終了後に行う）。
+ * 待ち行列を1件ずつ処理する。保存は録音中でも行う。書き起こしは、スマホ・タブレットでは、この端末が録音している間は待つ
+ * （録音を安定させるため。保存だけ先に済ませ、書き起こしはPCに任せるか、録音の終了後に行う）。
+ * PCは、設定がオンなら、録音している間も前の会議の書き起こしを進める（v3.0）。
  */
+const queueReady = (q) => q.phase !== 'transcribe' || !S.rec || transcribeWhileRec();
+
 async function processQueue() {
   if (S.proc || S.queueRunning) return;
   S.queueRunning = true;
   try {
     for (;;) {
       if (S.proc) break;
-      const i = S.queue.findIndex((q) => q.phase !== 'transcribe' || !S.rec);
+      const i = S.queue.findIndex(queueReady);
       if (i < 0) break;
       const item = S.queue.splice(i, 1)[0];
       if (S.halt && item.phase !== 'save' && !item.force) {
@@ -1073,7 +1208,14 @@ async function processQueue() {
   } finally {
     S.queueRunning = false;
   }
-  if (!S.proc && !S.queue.some((q) => q.phase !== 'transcribe' || !S.rec)) endDarkAfterProc();
+  if (!S.proc && !S.queue.some(queueReady)) endDarkAfterProc();
+  writeHeartbeat(true);
+}
+
+/** 録音を始めた：スマホ・タブレットで書き起こしの途中なら、一時停止する（録音を優先する。保存は続ける） */
+function pauseForRecording() {
+  if (transcribeWhileRec() || !S.procPause) return;
+  try { S.procPause.abort(); } catch { /* 無視 */ }
 }
 
 async function runQueueItem(item) {
@@ -1085,29 +1227,61 @@ async function runQueueItem(item) {
     if (!(await ensureMs(false))) { failQuiet('OneDriveに再サインインしてから、もう一度「保存」を押してください'); await refreshUnsaved(); render(); return; }
   } catch (e) { failQuiet(errorMessage(e)); await refreshUnsaved(); render(); return; }
   let phase = item.phase;
-  let reserve = false;
-  if (phase === 'all' && S.rec) {
-    // 録音中：保存だけ先に済ませ、書き起こしは録音の終了後に行う（ほかの端末が先に書き起こさないよう、予約しておく）
+  let deferred = false;
+  if (phase === 'all' && S.rec && !transcribeWhileRec()) {
+    // 録音中（スマホ・タブレット）：保存だけ先に済ませる。書き起こしは、PCが動いていればPCが先に始め、いなければ録音の終了後にこの端末で行う
     phase = 'save';
-    reserve = true;
+    deferred = true;
     S.queue.push({ id: s.id, session: s, phase: 'transcribe' });
   }
+  // 保存済みの会議の書き起こし：始める前に、ほかの端末が済ませていないか・処理中でないかを確かめ、引き受ける印を付ける（v3.0）
+  if (phase === 'transcribe' && s.folderPath && s.steps && s.steps.audio && !s.steps.transcript) {
+    const c = await pipe.claimTranscription(s.folderPath).catch(() => ({ ok: true })); // 確かめられないときは、そのまま進める
+    if (!c.ok && c.reason !== 'missing' && c.reason !== 'noaudio') {
+      S.queue = S.queue.filter((q) => !(q.id === s.id && q.phase === 'transcribe'));
+      if (c.reason === 'done') {
+        // ほかの端末（PC）が書き起こし済み：端末内の写しを新しくする
+        try { const fresh = await pipe.loadRemoteSession(s.folderPath); if (S.session && S.session.id === s.id && !S.rec) S.session = fresh; } catch { /* 無視 */ }
+        if (item.force) toast(`「${s.title}」は、${(c.meta && c.meta.processingName) || 'ほかの端末'}で書き起こし済みです`, 'info', 6000);
+      } else {
+        S.awaiting.set(s.id, s);
+        if (item.force) toast(`「${s.title}」は、${(c.meta && c.meta.processingName) || 'ほかの端末'}で書き起こし中です。できあがると、ここでお知らせします。`, 'info', 7000);
+      }
+      await refreshUnsaved();
+      render();
+      return;
+    }
+  }
   const runPhase = phase === 'transcribe' ? 'all' : phase;
+  // スマホ・タブレット：書き起こしの途中で録音を始めたら、書き起こしだけを一時停止する
+  const pause = runPhase === 'all' && !transcribeWhileRec() ? new AbortController() : null;
+  if (pause && S.rec) pause.abort();
+  S.procPause = pause;
   let chain = false; // 書き起こしに続けて、議事録まで作るか
   S.proc = { sessionId: s.id, kind: 'step1', phase: runPhase, title: s.title, progress: { text: '開始しています' } };
   renderProc();
+  writeHeartbeat(true);
   await withWakeLock(async () => {
     try {
-      if (reserve) { s.reservedBy = st.deviceId; s.reservedAt = Date.now(); } else if (runPhase === 'all') { s.reservedBy = null; s.reservedAt = null; }
-      await pipe.runStep1(s, { phase: runPhase, onProgress: (p) => { if (p && S.proc) { S.proc.progress = p; renderProc(); } } });
+      s.reservedBy = null; s.reservedAt = null; // v2.9までの「録音の終了後に書き起こす」予約は使わない（引き受ける印で代える）
+      await pipe.runStep1(s, { phase: runPhase, pauseSignal: pause ? pause.signal : null, onProgress: (p) => { if (p && S.proc) { S.proc.progress = p; renderProc(); } } });
       const fell = s.audioInfo && s.audioInfo.note; // 圧縮できず、WAVで保存した
-      if (s.status === 'saved') {
-        if (reserve) toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。書き起こしは、録音の終了後に行います。`, 'ok', 6000);
+      if (s.paused) {
+        // 録音を始めたため、書き起こしを一時停止した：録音の終了後に続ける（PCが動いていれば、PCが先に進める）
+        S.queue.push({ id: s.id, session: s, phase: 'transcribe' });
+        S.awaiting.set(s.id, s);
+        toast(`録音を始めたため、「${s.title}」の書き起こしを一時停止しました（保存は済んでいます）。PCが動いていればPCで、いなければ録音の終了後にこの端末で続けます。`, 'info', 8000);
+      } else if (s.status === 'saved') {
+        if (deferred) toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。書き起こしは、PCが動いていればPCで、いなければ録音の終了後にこの端末で行います。`, 'ok', 6000);
         else if (item.halted) toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。Geminiが止まっているため、書き起こしは「再開する」の後に行います。`, 'warn', 8000);
-        else { S.awaiting.set(s.id, s); toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。書き起こしは、PCでこのアプリを開くと自動で始まります。`, fell ? 'warn' : 'ok', 8000); }
+        else {
+          S.awaiting.set(s.id, s);
+          const w = await refreshWorkers();
+          toast(`「${s.title}」をOneDriveに保存しました${audioSizeNote(s)}。${workerNote(w)}`, fell ? 'warn' : 'ok', 9000);
+        }
       } else {
         chain = autoAllOn() && !(s.steps && s.steps.minutes);
-        toast(chain ? `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。続けて議事録を作り${relayReady() ? '、カレンダーに登録し' : ''}ます。` : `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。「② 議事録作成」を押せます。`, 'ok', 7000);
+        if (document.visibilityState === 'visible') toast(chain ? `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。続けて議事録を作り${relayReady() ? '、カレンダーに登録し' : ''}ます。` : `「${s.title}」の書き起こしが完了しました${audioSizeNote(s)}。「② 議事録作成」を押せます。`, 'ok', 7000);
         if (S.halt && item.force) resumeHalt({ quiet: true }); // 自分で再試行して通った＝上限が戻った。ほかの止まっていた会議も続ける
         checkSpendWarning();
       }
@@ -1117,6 +1291,7 @@ async function runQueueItem(item) {
       if (e && e.halt) await setHalt(e, { id: s.id, folderPath: s.folderPath, step: 'step1' });
       else toast(`「${s.title}」の処理で問題が起きました：${errorMessage(e)}`, 'error', 9000);
     } finally {
+      if (S.procPause === pause) S.procPause = null;
       S.proc = null;
       await refreshUnsaved();
       render();
@@ -1176,6 +1351,7 @@ async function autoMinutes(s) {
   if (S.proc || !(s.steps && s.steps.transcript) || (s.steps && s.steps.minutes)) return;
   S.proc = { sessionId: s.id, kind: 'step2', title: s.title, progress: { text: '議事録の準備をしています' } };
   renderProc();
+  writeHeartbeat(true);
   await withWakeLock(async () => {
     try {
       await pipe.runStep2(s, { onProgress: (p) => { if (p && S.proc) { S.proc.progress = p; renderProc(); } } });
@@ -1190,8 +1366,11 @@ async function autoMinutes(s) {
       S.proc = null;
       await refreshUnsaved();
       render();
+      writeHeartbeat(true);
     }
   });
+  // 議事録を作っている間に、ほかの端末が保存した会議があれば続ける（PCの自動処理）
+  if (!S.queue.length) scanWaiting(true);
 }
 
 /** 保存した録音データの形式と大きさの一言（例：「（録音データはM4Aで21MB。WAVの約1/5）」） */
@@ -1232,20 +1411,116 @@ async function transcribeRemote(folderPath, { auto = false } = {}) {
  * 30秒ごと（と、保存の通知を受けたとき）に調べる。処理中・録音中は調べない。
  */
 async function scanWaiting(force = false) {
-  if (!transcribesHere() || !S.status.ms || !setupStatus().gemini || S.scanning || S.halt) return;
-  if (S.rec || S.proc || S.queue.length || (document.visibilityState !== 'visible' && !force)) return;
+  if (!transcribesHere() || !S.status.ms || !setupStatus().gemini || S.scanning || S.halt || !S.leader) return;
+  if ((S.rec && !transcribeWhileRec()) || S.proc || S.queue.length) return;
+  // 画面が見えていないときも、自動処理を受け持つPCは調べる（v3.0）
+  if (document.visibilityState !== 'visible' && !force && !workerOn()) return;
   S.scanning = true;
   try {
     const list = await pipe.findWaitingTranscription();
-    const me = getSettings().deviceId;
     for (const meta of list) {
-      // ほかの端末が「録音の終了後に自分で書き起こす」と予約している会議は、6時間は手を出さない
-      if (meta.reservedBy && meta.reservedBy !== me && Date.now() - (meta.reservedAt || 0) < 6 * 3600 * 1000) continue;
       if (S.queue.some((q) => q.id === meta.id)) continue;
-      toast(`${meta.deviceName || 'ほかの端末'}が保存した「${meta.title}」の書き起こしを始めます`, 'ok', 6000);
+      // 引き受ける印を付けてから始める（2台が同時に同じ会議を書き起こさない）。1回に引き受けるのは1件（残りは、終わってから次の確認で）
+      const c = await pipe.claimTranscription(meta.folderPath).catch(() => ({ ok: false }));
+      if (!c.ok) continue;
+      if (document.visibilityState === 'visible') toast(`${meta.deviceName || 'ほかの端末'}が保存した「${meta.title}」の書き起こしを始めます`, 'ok', 6000);
       await transcribeRemote(meta.folderPath, { auto: true });
+      break;
     }
   } catch { /* 次回 */ } finally { S.scanning = false; }
+}
+
+// ---------------------------------------------------------------------------
+// v3.0：PCが起動していれば、自動で進む（画面が見えていなくても処理する）
+// ---------------------------------------------------------------------------
+/** この端末は、画面が見えていなくても自動で処理するか（PCで、書き起こしを行い、設定がオンのとき） */
+function workerOn(st = getSettings()) {
+  return transcribesHere() && !isTouchDevice() && st.sync.background !== false;
+}
+
+/** この端末で録音している間も、前の会議の書き起こしを進めるか（PCのみ。スマホ・タブレットは録音を優先して待つ） */
+function transcribeWhileRec(st = getSettings()) {
+  return !isTouchDevice() && st.sync.transcribeWhileRecording !== false;
+}
+
+/**
+ * 同じブラウザでこのアプリの画面を複数開いても、自動処理を受け持つのは1つだけにする（Web Locks）。
+ * 受け持っている画面を閉じると、ほかの画面が引き継ぐ。
+ */
+function electLeader() {
+  if (typeof navigator === 'undefined' || !navigator.locks || !navigator.locks.request) { S.leader = true; return; }
+  navigator.locks.request('mtgrec-worker', () => {
+    S.leader = true;
+    renderHeader();
+    writeHeartbeat(true);
+    setTimeout(() => scanWaiting(true), 1500);
+    return new Promise(() => {}); // 画面を閉じるまで持ち続ける
+  }).catch(() => { S.leader = true; });
+}
+
+/** 自動で処理する端末として、在席を知らせる（数分ごと。処理の開始・終了や、Geminiの停止のときはすぐ） */
+async function writeHeartbeat(force = false) {
+  try {
+    const st = getSettings();
+    if (!transcribesHere() || !S.leader || !S.status.ms || !setupStatus(st).gemini || !st.onedrive.clientId) return;
+    const busy = S.proc ? { title: S.proc.title || '', kind: S.proc.kind } : null;
+    const info = {
+      deviceId: st.deviceId, deviceName: st.deviceName, at: Date.now(),
+      bg: workerOn(st), visible: document.visibilityState === 'visible',
+      busy, waiting: S.queue.length, halted: S.halt ? S.halt.code : null, recording: !!S.rec, version: APP_VERSION,
+    };
+    const sig = JSON.stringify({ ...info, at: 0 });
+    const since = Date.now() - S.hbAt;
+    if (since < 15 * 1000) return; // 書きすぎない（最短15秒）
+    if (!force && sig === S.hbSig && since < 3 * 60 * 1000) return;
+    S.hbAt = Date.now();
+    S.hbSig = sig;
+    await pipe.writeWorker(info);
+  } catch { /* 次回 */ }
+}
+
+/** 保存だけ行う端末（スマホ）：自動で処理する端末（PC）が動いているかを確かめる */
+async function refreshWorkers() {
+  if (!S.status.ms || S.refreshingWorkers) return S.workers;
+  S.refreshingWorkers = true;
+  try {
+    const list = await pipe.readWorkers();
+    S.workers = { ...tp.workerSummary(list, { selfId: getSettings().deviceId }), at: Date.now() };
+    renderHeader();
+    if (S.view === 'meeting' && !S.rec) renderProc();
+  } catch { /* 次回 */ } finally { S.refreshingWorkers = false; }
+  return S.workers;
+}
+
+const HALT_SHORT = { spend_cap: '月の利用上限', tier_cap: '請求先アカウント全体の上限', prepay: '前払い残高が0ドル', daily_limit: '1日の上限' };
+
+/** 保存した後に添える一言：書き起こし・議事録・カレンダーは、どこで進むか */
+function workerNote(w = S.workers) {
+  const cal = relayReady() ? '・カレンダーの登録' : '';
+  if (!w) return '書き起こしは、PCでこのアプリを開いていれば自動で始まります。';
+  if (w.state === 'ok') return `書き起こし・議事録${cal}は、${w.worker.deviceName || 'PC'}で自動で進みます。この端末では、続けて次の会議を録音できます。`;
+  if (w.state === 'halted') return `${w.worker.deviceName || 'PC'}のGeminiが止まっています（${HALT_SHORT[w.worker.halted] || '上限'}）。PCの「会議」の画面の案内に従って再開すると、続きから自動で進みます。`;
+  const last = w.last ? `（${w.last.deviceName || 'PC'}を最後に確認したのは${tp.agoText(Date.now() - (w.last.at || 0))}）` : '';
+  return `書き起こしをするPCが、いま動いていません${last}。PCでこのアプリが起動すると、自動で始まります。急ぐときは「この端末で書き起こす」を押してください。`;
+}
+
+/**
+ * 画面が見えていない間に、OneDriveのサインインが切れそうになったPC：処理も録音もしていなければ、
+ * 画面ごと一瞬だけサービスへ移動してつなぎ直す（見えない枠でつなぎ直せないブラウザ向け。開いた直後と同じ方法）。
+ * 入力の途中の内容が失われないよう、メモ欄が空で、設定画面を開いていないときだけ行う。
+ */
+async function backgroundBounce() {
+  const st = getSettings();
+  if (!workerOn(st) || !S.leader || st.connection.autoRenew === false || navigator.onLine === false || location.search) return false;
+  if (document.visibilityState === 'visible' || !S.hiddenSince || Date.now() - S.hiddenSince < 10 * 60 * 1000) return false;
+  if (S.rec || S.proc || S.queue.length || S.standbyAgent || S.pending || S.view === 'settings') return false;
+  const memo = $('#memo-input');
+  if (memo && memo.value.trim()) return false;
+  if ((await msRenewal()) !== 'expired') return false;
+  if (!(await canBounce('ms')) || !(await reachable('ms'))) return false;
+  if (S.rec || S.proc || S.queue.length || document.visibilityState === 'visible') return false;
+  await silentRedirect('ms', { clientId: st.onedrive.clientId });
+  return true;
 }
 
 /** 録音した端末側：保存した会議が、ほかの端末（PC）で書き起こされたかを確かめる */
@@ -1422,7 +1697,8 @@ function blackout() {
       getStatus: () => {
         if (S.rec) return { mode: 'rec', elapsed: S.rec.elapsed, saved: S.rec.savedSec, notes: S.warnings };
         if (S.standbyAgent) return { mode: 'standby' };
-        if (S.pending && !S.proc) return { mode: 'done', duration: S.pending.durationSec, saveLabel: saveLabel() };
+        // 録音を終えた会議の確認（自動で保存するまでの秒数を含む）は、ほかの会議の処理中でも先に見せる
+        if (S.pending) return { mode: 'done', duration: S.pending.durationSec, saveLabel: saveLabel(), autoIn: autoLeftSec(), holdNote: S.holdReason ? holdText(S.holdReason) : '' };
         const p = (S.proc && S.proc.progress) || {};
         const head = S.proc ? (S.proc.kind === 'step2' ? '② 議事録を作成中' : S.proc.phase === 'save' ? 'OneDriveに保存中' : '① 保存・書き起こし中') : '';
         return { mode: 'proc', progressText: S.proc ? `${head}：${p.text || ''}` : '処理を準備しています', progressRatio: p.ratio || 0 };
@@ -1440,6 +1716,7 @@ function blackout() {
       onSave: () => { if (S.pending) savePending(S.pending); },
       onSaveNext: () => { if (S.pending) savePending(S.pending, { next: true }); },
       onNext: () => handleStart({ quick: true }),
+      onDiscard: () => { if (S.pending) discardPending(S.pending); },
       onStandbyStart: () => handleStart(),
       onStandbyStop: () => leaveStandby(),
       onExit: () => { S.darkProc = false; render(); },
@@ -1592,7 +1869,7 @@ function renderProc() {
   if (!box) { if (S.view === 'detail') renderDetailBody(); return; }
   clear(box);
   const waiting = S.queue.length;
-  const waitLine = waiting ? el('p', { class: 'queue-line', id: 'queue-line' }, `このあとの処理待ち：${waiting}件${S.rec && S.queue.some((q) => q.phase === 'transcribe') ? '（書き起こしは、録音の終了後に行います）' : ''}`) : null;
+  const waitLine = waiting ? el('p', { class: 'queue-line', id: 'queue-line' }, `このあとの処理待ち：${waiting}件${S.rec && !transcribeWhileRec() && S.queue.some((q) => q.phase === 'transcribe') ? '（書き起こしは、PCが動いていればPCで、いなければ録音の終了後に行います）' : ''}`) : null;
   if (S.proc) {
     const p = S.proc.progress || {};
     const head = S.proc.kind === 'step2' ? '② 議事録を作成中' : S.proc.phase === 'save' ? 'OneDriveに保存中' : '① 保存・書き起こし中';
@@ -1602,7 +1879,7 @@ function renderProc() {
       el('p', {}, p.text || ''),
       progressBar(p.ratio),
       waitLine,
-      el('p', { class: 'muted small' }, '完了まで画面をつけたままにしてください。次の会議の録音は、いつでも始められます。')));
+      el('p', { class: 'muted small' }, workerOn() ? 'このPCは、画面を最小化しても処理を続けます（アプリの画面を閉じると止まります）。次の会議の録音は、いつでも始められます。' : '完了まで画面をつけたままにしてください。次の会議の録音は、いつでも始められます。')));
     return;
   }
   if (waitLine) box.appendChild(el('section', { class: 'card' }, waitLine));
@@ -1616,7 +1893,7 @@ function renderProc() {
     !relayReady() && !(s.steps && s.steps.calendar && !s.calendarPending) ? calSetupHint() : null);
   const row = el('div', { class: 'row' });
   if (s.status === 'saved') {
-    card.appendChild(el('p', { class: 'muted small' }, '録音はOneDriveに保存済みです。書き起こしは、PCでこのアプリを開くと自動で始まります。できあがると、ここでお知らせします。'));
+    card.appendChild(el('p', { class: 'muted small', id: 'worker-note' }, `録音はOneDriveに保存済みです。${workerNote()}できあがると、ここでお知らせします。`));
     row.appendChild(el('button', { class: 'btn', type: 'button', id: 'btn-transcribe-here', onclick: () => runStep1UI(s) }, 'この端末で書き起こす'));
   } else if (!(s.steps && s.steps.transcript)) row.appendChild(el('button', { class: 'btn primary', type: 'button', onclick: () => runStep1UI(s, { forceTranscribe: s.status === 'error' && !!(s.steps && s.steps.audio) }) }, s.status === 'error' ? '① を再試行' : '① 保存・書き起こし'));
   else row.appendChild(el('button', { class: 'btn primary', type: 'button', onclick: () => runStep2UI(s) }, s.steps.minutes ? '② 議事録を作り直す' : '② メモを組み込んで議事録作成'));
@@ -2512,7 +2789,10 @@ function viewSettings() {
   // 録音・書き起こし・メモ
   const r = st.recording;
   const cb = (v) => el('input', { type: 'checkbox', checked: v });
-  const hp = cb(r.highpass); const ns = cb(r.noiseSuppression); const agc = cb(r.autoGainControl); const ec = cb(r.echoCancellation); const hold = cb(r.holdToStop); const auto1 = cb(!!r.autoSave);
+  const hp = cb(r.highpass); const ns = cb(r.noiseSuppression); const agc = cb(r.autoGainControl); const ec = cb(r.echoCancellation); const hold = cb(r.holdToStop); const auto1 = cb(r.autoProcess !== false);
+  auto1.id = 'set-auto-process';
+  const bgOn = cb(st.sync.background !== false); bgOn.id = 'set-bg';
+  const recTr = cb(st.sync.transcribeWhileRecording !== false); recTr.id = 'set-rec-transcribe';
   const dark = el('select', { class: 'input' },
     [['auto', '自動（スマホ・タブレットで録音するときだけ黒くする）'], ['on', 'いつも黒くする（PCでも）'], ['off', '黒くしない']].map(([v, label]) => el('option', { value: v, selected: (r.darkOnStart || 'auto') === v }, label)));
   const filler = el('select', { class: 'input' }, el('option', { value: 'standard', selected: st.transcript.fillerLevel === 'standard' }, '標準（えー・あのー等を除く）'), el('option', { value: 'none', selected: st.transcript.fillerLevel === 'none' }, 'そのまま（一字一句）'));
@@ -2532,13 +2812,16 @@ function viewSettings() {
     el('label', { class: 'check' }, agc, '音量を自動で調整する'),
     el('label', { class: 'check' }, ec, 'エコー除去（スピーカーで会議音声を流しながら同じ端末で録る場合のみ）'),
     el('label', { class: 'check' }, hold, '録音の終了は長押しで行う（誤タップ防止）'),
-    el('label', { class: 'check' }, auto1, '録音を終了したら、確認なしで①（保存・書き起こし）を始める（外すと、終了後に「保存して書き起こす」か「破棄」を選びます）'),
+    el('label', { class: 'check' }, auto1, `録音を終えたら、確認なしで保存し、書き起こし・議事録の作成・カレンダーの登録まで自動で進める（おすすめ。終えてから${autoDelaySec()}秒の間は「保存しない」を選べます。${holdText('short').replace('のため、自動では保存していません', '')}と、ほとんど無音の録音は、保存するか確かめます。外すと、毎回「保存して書き起こす」か「破棄」を選びます）`),
     f('録音を始めたときの画面', dark, '黒い画面では、2回タップで操作が出ます。録音が止まったときだけ、明るくして振動で知らせます。'),
     f('ケバ取り', filler),
     el('label', { class: 'check' }, skipSil, '2秒以上の無音は、Geminiに送らない（書き起こしが速く・安くなります。時刻は録音の時刻のまま。ごく小さな声が抜ける場合は外してください）'),
     f('定型句（1行に1つ）', phrases),
     f('OneDriveに保存する録音データの形式', audioFmt, 'M4Aは、1時間の録音で約20MB（WAVは約115MB）です。保存にかかる時間と通信量が減ります。端末によっては約40MBになります（16kHzのまま圧縮できない端末）。圧縮に対応していない端末や、圧縮後の確認に失敗したときは、自動でWAVで保存します。書き起こしは、圧縮する前の音声で行います（ほかの端末が書き起こす場合は、圧縮した音声を使います）。'),
-    f('書き起こしを行う端末', trSel, 'スマホは保存だけにすると、画面をつけておく時間が短くなります。書き起こしは、PCでこのアプリを開いている間に自動で行われます。'),
+    f('書き起こしを行う端末', trSel, 'スマホは保存だけにすると、画面をつけておく時間が短くなります。書き起こし・議事録・カレンダーの登録は、PCでこのアプリが開いていれば（最小化していても）自動で行われます。'),
+    isTouchDevice() ? null : el('label', { class: 'check' }, bgOn, 'このPCは、画面が見えていなくても（最小化・ほかのアプリの裏でも）、ほかの端末が保存した会議を自動で処理する（おすすめ。アプリの画面を閉じると止まります）'),
+    isTouchDevice() ? null : el('label', { class: 'check' }, recTr, 'このPCで録音している間も、前の会議の書き起こしを進める（回線が細く、Web会議の音声が途切れる場合は外してください）'),
+    isTouchDevice() ? null : pcAutoStartHelp(),
     el('label', { class: 'check' }, autoMin, '書き起こしが終わったら、続けて議事録（②）の作成とカレンダーの登録まで自動で行う（おすすめ。外すと、②は自分で押します。自動で作った後にメモを書き足したときは「② 議事録を作り直す」で反映できます）'),
     f('2台の同期の間隔（秒）', poll),
     el('button', {
@@ -2546,16 +2829,26 @@ function viewSettings() {
       onclick: async () => {
         await saveSettings({
           deviceName: devName.value.trim() || st.deviceName,
-          recording: { highpass: hp.checked, noiseSuppression: ns.checked, autoGainControl: agc.checked, echoCancellation: ec.checked, holdToStop: hold.checked, autoSave: auto1.checked, darkOnStart: dark.value, audioFormat: audioFmt.value },
+          recording: { highpass: hp.checked, noiseSuppression: ns.checked, autoGainControl: agc.checked, echoCancellation: ec.checked, holdToStop: hold.checked, autoProcess: auto1.checked, darkOnStart: dark.value, audioFormat: audioFmt.value },
           transcript: { fillerLevel: filler.value, skipSilence: skipSil.checked },
           memo: { phrases: phrases.value.split('\n').map((x) => x.trim()).filter(Boolean) },
-          sync: { pollSec: Math.max(3, Number(poll.value) || 5), transcribe: trSel.value },
+          sync: { pollSec: Math.max(3, Number(poll.value) || 5), transcribe: trSel.value, ...(isTouchDevice() ? {} : { background: bgOn.checked, transcribeWhileRecording: recTr.checked }) },
           minutes: { autoAll: autoMin.checked },
         });
         await pushShared();
+        S.hbAt = 0;
+        writeHeartbeat(true);
+        renderHeader();
         toast('保存しました', 'ok');
       },
     }, '保存')));
+
+  // 通信の確認（v3.0）：「Failed to fetch」など、通信の失敗の原因の見当をつける
+  const netBox = el('div', { id: 'netcheck-box' });
+  wrap.appendChild(section('通信の確認',
+    el('p', { class: 'muted small' }, '書き起こしなどで「通信に失敗しました」（英語では「Failed to fetch」）と出るときに押してください。OneDrive・Gemini・カレンダーの自動登録に、この端末からつながるかを順に確かめます（会議の内容は送りません）。結果は「結果をコピー」で開発者に渡せます。'),
+    el('div', { class: 'row' }, el('button', { class: 'btn', type: 'button', id: 'btn-netcheck', onclick: () => runNetCheck(netBox) }, '通信を確かめる')),
+    netBox));
 
   // 機密保護・設定の書き出し（月の利用上限は、v2.9から「Gemini」の欄に移した）
   const ret = inp(st.privacy.localRetentionDays, { type: 'number', min: '0', max: '90' });
@@ -2569,6 +2862,69 @@ function viewSettings() {
 
   wrap.appendChild(el('p', { class: 'muted small center' }, `端末ID：${st.deviceId}　／　AI会議補助 v${APP_VERSION.replace(/\.0$/, '')}`));
   return wrap;
+}
+
+/**
+ * 通信の確認（設定画面）：OneDrive（サインイン・Graph・ファイルの読み込み2通り）・Gemini・カレンダーの自動登録に、
+ * この端末からつながるかを順に確かめ、結果を表示する（会議の内容は送らない）
+ */
+async function runNetCheck(box) {
+  const st = getSettings();
+  const lines = [];
+  const show = (done = false) => {
+    clear(box);
+    box.appendChild(el('ul', { class: 'netcheck small', id: 'netcheck-result' }, lines.map((t) => el('li', {}, t))));
+    if (done) {
+      const text = [`AI会議補助 v${APP_VERSION}　${new Date().toLocaleString('ja-JP')}`, `端末：${st.deviceName}（${navigator.userAgent}）`, ...lines].join('\n');
+      box.appendChild(el('div', { class: 'row' }, el('button', { class: 'btn ghost', type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(text); toast('結果をコピーしました', 'ok'); } catch { toast('コピーできませんでした。画面の文字を選んでコピーしてください', 'warn'); } } }, '結果をコピー')));
+    }
+  };
+  const add = (ok, label, detail = '') => { lines.push(`${ok === true ? '✓' : ok === false ? '✗' : '－'} ${label}${detail ? `：${detail}` : ''}`); show(); };
+  const btn = $('#btn-netcheck');
+  if (btn) btn.disabled = true;
+  try {
+    add(navigator.onLine !== false, 'インターネット', navigator.onLine === false ? 'つながっていません' : 'つながっています');
+    if (!st.onedrive.clientId) add(null, 'OneDrive', '未設定');
+    else {
+      let signed = false;
+      try { await msGetToken(st.onedrive.clientId); signed = true; add(true, 'OneDriveのサインイン（login.microsoftonline.com）'); } catch (e) { add(false, 'OneDriveのサインイン（login.microsoftonline.com）', errorMessage(e)); }
+      if (signed) {
+        try { const me = await od.getMe(); add(true, 'OneDrive（graph.microsoft.com）', me.userPrincipalName || ''); } catch (e) { add(false, 'OneDrive（graph.microsoft.com）', errorMessage(e)); }
+        try {
+          let path = od.joinPath(rootPath(), '_app', 'settings.json');
+          if (!(await od.getItem(path))) { path = od.joinPath(rootPath(), '_app', 'netcheck.json'); await od.ensureFolder(od.joinPath(rootPath(), '_app')); await od.uploadJson(path, { at: Date.now() }); }
+          const d = await od.diagnoseRead(path);
+          add(d.url.ok, `OneDriveのファイルの読み込み（ダウンロード用アドレス：${d.url.host || '不明'}）`, d.url.ok ? '' : d.url.reach ? `ブラウザが読み込みを止めました（${d.url.error}）` : d.url.reach === false ? `置き場所に接続できません（${d.url.error}）` : d.url.error);
+          add(d.stream.ok, 'OneDriveのファイルの読み込み（Graphから直接）', d.stream.ok ? '' : d.stream.error);
+          if (!d.url.ok && d.stream.ok) add(null, '判定', 'このブラウザでは、OneDriveのファイルを「Graphから直接」受け取る方法で読みます（自動で切り替わります）');
+          else if (!d.url.ok && !d.stream.ok) add(false, '判定', 'OneDriveのファイルを読めません。この結果をコピーして、開発者にお知らせください');
+        } catch (e) { add(false, 'OneDriveのファイルの読み込み', errorMessage(e)); }
+      }
+    }
+    if (!setupStatus(st).gemini) add(null, 'Gemini', '未設定');
+    else {
+      try { const models = await testApiKey(st.gemini.apiKey); add(true, 'Gemini（generativelanguage.googleapis.com）', `使えるモデル ${models.length}件`); } catch (e) { add(false, 'Gemini（generativelanguage.googleapis.com）', errorMessage(e)); }
+    }
+    if (relayReady(st)) {
+      try { await relayCall('ping'); add(true, 'カレンダーの自動登録（script.google.com）'); } catch (e) { add(false, 'カレンダーの自動登録（script.google.com）', errorMessage(e)); }
+    } else add(null, 'カレンダーの自動登録', '未設定（任意）');
+  } finally {
+    if (btn) btn.disabled = false;
+    show(true);
+  }
+}
+
+/** PCを起動したら、このアプリが開いて自動で処理するようにする手順（設定画面。最初に1回） */
+function pcAutoStartHelp() {
+  const url = location.origin + location.pathname.replace(/[^/]*$/, '');
+  return el('details', { class: 'sub', id: 'pc-autostart' },
+    el('summary', {}, 'PCを起動したら、自動で処理が進むようにする（最初に1回・3分ほど）'),
+    el('ol', { class: 'small' },
+      el('li', {}, 'このアプリを「アプリとしてインストール」しておきます（Chromeの右上の︙ →「キャスト、保存、共有」→「ページをアプリとしてインストール」。インストール済みなら不要）。'),
+      el('li', {}, 'Chromeのアドレス欄に about://apps と入れて開き、このアプリのアイコンを右クリックして、「ログイン時にアプリを開く」（英語の表示では「Start app when you sign in」）にチェックを入れます。'),
+      el('li', {}, ['Chromeの設定の「パフォーマンス」（about://settings/performance）で、「常にアクティブにするサイト」の「追加」を押し、次のアドレスを追加します：', el('code', {}, url), '（メモリセーバーや省エネモードで、このアプリの画面が止められないようにするため）']),
+      el('li', {}, 'Windowsの「設定」→「システム」→「電源」で、「電源に接続時に、次の時間が経過した後にデバイスをスリープ状態にする」を「なし」か長めにします（スリープ中は処理が止まり、起きると続きから進みます）。'),
+      el('li', {}, 'あとは、アプリの画面を閉じずに、最小化しておくだけです。画面の上部に「自動処理 ✓」と出ていれば、ほかの端末が保存した会議を、このPCが自動で書き起こし、議事録とカレンダーの登録まで行います。')));
 }
 
 async function pushShared() {

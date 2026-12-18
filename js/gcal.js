@@ -57,11 +57,16 @@ async function call(method, path, body) {
   const g = getSettings().google;
   await googleEnsure(g.clientId, g.account).catch(() => false);
   const t = await googleGetToken();
-  const r = await fetch(`${API}${path}`, {
-    method,
-    headers: { Authorization: `Bearer ${t}`, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  let r;
+  try {
+    r = await fetch(`${API}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${t}`, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    throw new AppError('Googleカレンダーに接続できませんでした（インターネットへの接続を確かめてください）。', { cause: e });
+  }
   if (r.status === 204) return null;
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
